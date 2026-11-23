@@ -34,13 +34,16 @@ def _vault(args) -> Vault:
 def _owner(args):
     """Owner-only commands refuse to run under an agent identity, so an agent cannot
     administer the vault by accident (see SECURITY.md for the same-OS-user limitation)."""
+    ambient = args.agent or os.environ.get("AGENTVAULT_AGENT")
     if not getattr(args, "owner", False):
-        agent = args.agent or os.environ.get("AGENTVAULT_AGENT")
-        if agent:
-            _vault(args).audit.record(f"agent:{agent}", args.cmd, ok=False, reason="owner-only command")
-            raise AuthError(f"'{args.cmd}' is an owner-only command and cannot run as agent '{agent}' "
+        if ambient:
+            _vault(args).audit.record(f"agent:{ambient}", args.cmd, ok=False, reason="owner-only command")
+            raise AuthError(f"'{args.cmd}' is an owner-only command and cannot run as agent '{ambient}' "
                             "(pass --owner, or unset AGENTVAULT_AGENT, to act as the owner)")
-    return _vault(args).owner_session()
+    s = _vault(args).owner_session()
+    if ambient:  # keep attribution honest: owner rights were taken while an agent identity was set
+        s.vault.audit.record("owner", args.cmd, via="--owner", ambient_agent=ambient)
+    return s
 
 
 def _session(args, vault: Vault | None = None):
@@ -122,8 +125,27 @@ def cmd_uninstall(args) -> int:
     if not args.owner and (args.agent or os.environ.get("AGENTVAULT_AGENT")):
         raise AuthError("uninstall is an owner-only command; pass --owner or unset AGENTVAULT_AGENT")
     v = _vault(args)
-    if args.purge and not v.installed():
-        raise AgentVaultError(f"{v.home} does not look like an AgentVault vault; refusing to delete it")
+    # All purge safety checks run BEFORE anything is removed, so a refusal leaves the vault intact.
+    if args.purge:
+        if not v.installed():
+            raise AgentVaultError(f"{v.home} does not look like an AgentVault vault; refusing to delete it")
+        try:
+            from . import locker
+
+            sess = v.owner_session()
+            reg = v.load_registry(sess.mk)
+            locked_projects = {pid: n for pid in reg["projects"]
+                               if (n := len(locker.at_risk(Path(reg["projects"][pid].get("root", "")),
+                                                           sess.store(pid))))}
+        except AgentVaultError:
+            locked_projects = {}
+        if locked_projects and not args.force:
+            total = sum(locked_projects.values())
+            raise ConfirmationRequired(
+                f"{total} AES-encrypted file(s) across {len(locked_projects)} project(s) would become permanently "
+                "undecryptable if the vault is deleted. Run `agentvault unlock` in each project first, or pass --force.")
+        if not _confirm(args, f"PERMANENTLY delete the vault at {v.home} (all project knowledge)?"):
+            raise ConfirmationRequired("purge requires --yes (consider `agentvault backup create` first)")
     installed = adapters.ADAPTERS
     if v.installed():
         try:
@@ -135,10 +157,6 @@ def cmd_uninstall(args) -> int:
             adapters.INSTALLERS[a][1]()
     print("Removed agent integrations (skills, hooks, MCP entries).")
     if args.purge:
-        if not v.installed():
-            raise AgentVaultError(f"{v.home} does not look like an AgentVault vault; refusing to delete it")
-        if not _confirm(args, f"PERMANENTLY delete the vault at {v.home} (all project knowledge)?"):
-            raise ConfirmationRequired("purge requires --yes (consider `agentvault backup create` first)")
         v.keystore.destroy()
         shutil.rmtree(v.home, ignore_errors=True)
         print(f"Deleted {v.home}.")
@@ -203,7 +221,8 @@ def cmd_projects(args) -> int:
     if args.remove:
         session = _owner(args)
         pid = session.require_project(explicit=args.remove)
-        session.remove_project(pid, confirm=_confirm(args, f"Delete all knowledge for project {pid}?"))
+        session.remove_project(pid, confirm=_confirm(args, f"Delete all knowledge for project {pid}?"),
+                               force=args.force)
         print(f"Removed project {pid}")
         return 0
     out(args, projects, "\n".join(f"{pid}  {m.get('name')}  {m.get('root') or ''}" for pid, m in projects.items())
@@ -334,6 +353,8 @@ def cmd_graph(args) -> int:
 def cmd_lock(args) -> int:
     from . import locker
 
+    if args.all and not args.yes:
+        raise ConfirmationRequired("`lock --all` encrypts every source file and removes the plaintext; add --yes")
     session = _session(args)
     pid, root = _project(args, session)
     rep = locker.lock(session, pid, root, paths=args.paths, include=args.include, exclude=args.exclude,
@@ -351,6 +372,8 @@ def cmd_lock(args) -> int:
         print(f"  ! WARNING: {len(rep['plaintext_in_history'])} file(s) were already committed in plaintext. Encryption "
               "protects future commits only;\n    earlier commits still contain readable code. To publish only "
               "ciphertext, push to a NEW repository or rewrite history (e.g. git filter-repo).")
+    for w in rep.get("git_warnings", []):
+        print(f"  ! git: {w}")
     print("  without the key the ciphertext cannot be decrypted. Unlock to edit: `agentvault unlock`.")
     return 0
 
@@ -360,6 +383,8 @@ def cmd_unlock(args) -> int:
 
     session = _session(args)
     pid, root = _project(args, session)
+    if args.permanently and not args.yes:
+        raise ConfirmationRequired("`unlock --permanently` stops encrypting these files; add --yes")
     rep = locker.unlock(session, pid, root, paths=args.paths, include=args.include, exclude=args.exclude,
                         permanently=args.permanently, confirm_overwrite=args.yes)
     msg = f"decrypted {len(rep['unlocked'])} file(s) (authenticated; content hashes verified)"
@@ -675,6 +700,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("uninstall", cmd_uninstall, "remove agent integrations (and optionally the vault)")
     sp.add_argument("--purge", action="store_true", help="also delete the vault and keys (destructive)")
     sp.add_argument("--yes", action="store_true")
+    sp.add_argument("--force", action="store_true", help="purge even if projects have encrypted files")
 
     sp = add("init", cmd_init, "register the current (or given) project in the vault and index it")
     sp.add_argument("path", nargs="?")
@@ -689,6 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("projects", cmd_projects, "list projects (or remove one with --remove)")
     sp.add_argument("--remove", metavar="PROJECT")
     sp.add_argument("--yes", action="store_true")
+    sp.add_argument("--force", action="store_true", help="remove even if the project has encrypted files")
     add("status", cmd_status, "show vault and project status")
     sp = add("lock", cmd_lock, "ENCRYPT source files (AES-256-GCM): unreadable without your key")
     sp.add_argument("paths", nargs="*", help="files or directories (default: all source files)")
@@ -698,6 +725,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--keep-plaintext", action="store_true", help="write ciphertext but keep the plaintext")
     sp.add_argument("--no-gitignore", action="store_true", help="do not add plaintext paths to .gitignore")
     sp.add_argument("--no-git", action="store_true", help="do not untrack plaintext / stage ciphertext in git")
+    sp.add_argument("--yes", action="store_true", help="confirm destructive breadth (required for --all)")
     sp.add_argument("--dry-run", action="store_true")
     sp = add("unlock", cmd_unlock, "DECRYPT locked files (requires the key)")
     sp.add_argument("paths", nargs="*")

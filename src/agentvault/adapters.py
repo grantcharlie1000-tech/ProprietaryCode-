@@ -50,16 +50,24 @@ def _install_commands(dest_dir: Path) -> list[str]:
     for name in COMMAND_NAMES:
         f = src / f"{name}.md"
         if f.exists():
-            shutil.copyfile(f, dest_dir / f"{name}.md")
-            out.append(str(dest_dir / f"{name}.md"))
+            dst = dest_dir / f"{name}.md"
+            _backup_once(dst)  # preserve a user's own same-named command, once
+            shutil.copyfile(f, dst)
+            out.append(str(dst))
     return out
 
 
 def _uninstall_commands(dest_dir: Path) -> None:
     for name in COMMAND_NAMES:
+        dst = dest_dir / f"{name}.md"
         try:
-            (dest_dir / f"{name}.md").unlink()
-        except FileNotFoundError:
+            # only remove a file that is ours (restore the user's backup if we made one)
+            if dst.exists() and "agentvault" in dst.read_text(encoding="utf-8", errors="replace").lower():
+                dst.unlink()
+            bak = dst.with_name(dst.name + ".agentvault-bak")
+            if bak.exists():
+                bak.replace(dst)
+        except OSError:
             pass
 
 

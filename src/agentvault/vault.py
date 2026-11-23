@@ -308,13 +308,24 @@ class Session:
         self.log("init", pid, root_hash=v._path_key(root))
         return pid, True
 
-    def remove_project(self, pid: str, confirm: bool) -> None:
+    def remove_project(self, pid: str, confirm: bool, force: bool = False) -> None:
         self.require_owner("project-remove")
         if not confirm:
             raise ConfirmationRequired("removing a project's knowledge is destructive; pass --yes")
         import shutil
 
         v = self.vault
+        if not (v.projects_dir / pid).is_dir():
+            raise ProjectNotFoundError(pid)
+        from . import locker
+
+        proj_root = Path(v.load_registry(self.mk)["projects"].get(pid, {}).get("root", ""))
+        risk = locker.at_risk(proj_root, self.store(pid)) if proj_root else list(
+            self.store(pid).load("locker").get("files", {}))
+        if risk and not force:
+            raise ConfirmationRequired(
+                f"project {pid} has {len(risk)} AES-encrypted file(s) with no plaintext copy; removing it DELETES the "
+                "key and makes them permanently undecryptable. Run `agentvault unlock` first, or pass --force.")
         with v._registry_lock():
             reg = v.load_registry(self.mk)  # type: ignore[arg-type]
             proj = reg["projects"].pop(pid, None)
@@ -410,21 +421,30 @@ class Session:
             else:
                 affected = list(a.get("projects", []))
                 del reg["agents"][name]
-            # Phase 1: stage re-encrypted copies; nothing existing is touched yet.
+            # Phase 1: stage re-encrypted copies; nothing existing is touched yet. This includes any
+            # encrypted working-tree files (*.avenc), so rotation can never orphan locked source.
+            from . import locker
+
             staged: list[tuple[ProjectStore, bytes]] = []
+            locked_staged: list[list] = []
             if rotate:
                 try:
                     for pid in affected:
-                        st = ProjectStore(v.projects_dir / pid, pid, crypto.b64d(reg["projects"][pid]["key"]),
-                                          can_heal=True)
+                        old = crypto.b64d(reg["projects"][pid]["key"])
+                        st = ProjectStore(v.projects_dir / pid, pid, old, can_heal=True)
                         stack.enter_context(st.lock)
                         st.finish_pending_rekey()
                         new = crypto.new_key()
                         st.prepare_rekey(new)
                         staged.append((st, new))
+                        root = Path(reg["projects"][pid].get("root", ""))
+                        files = st.load("locker").get("files", {})
+                        locked_staged.append(locker.rekey_prepare(root, files, pid, old, new))
                 except BaseException:
                     for st, _ in staged:
                         st.abort_rekey()
+                    for ls in locked_staged:
+                        locker.rekey_abort(ls)
                     raise
                 for st, new in staged:
                     reg["projects"][st.pid]["key"] = crypto.b64e(new)
@@ -444,6 +464,8 @@ class Session:
             # Phase 3: move staged files into place (only the owner can finish/roll back later).
             for st, new in staged:
                 st.commit_rekey(new)
+            for ls in locked_staged:
+                locker.rekey_commit(ls)
             if not project:
                 cfg = v.config()
                 cfg["revoked_agents"] = sorted(set(cfg.get("revoked_agents", [])) | {name})

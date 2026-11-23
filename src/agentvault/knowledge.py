@@ -113,15 +113,24 @@ def record(doc: dict, *, kind: str, title: str, body: str, actor: str, root: Pat
     chash = content_hash(kind, title, body)
     hashes = {p: file_hash(root, p) for p in paths} if root else {}
 
+    def _reserved_owned_by_other(e) -> bool:
+        ek = e.get("key") or ""
+        for prefix, owner in RESERVED_KEYS.items():
+            if ek.startswith(prefix) and ek != key and actor != owner:
+                return True
+        return False
+
     target = None
     if key:
         target = next((e for e in entries.values() if e.get("key") == key and e["status"] != "superseded"), None)
     if target is None:
-        target = next((e for e in entries.values() if e.get("hash") == chash and e["status"] != "superseded"), None)
+        target = next((e for e in entries.values() if e.get("hash") == chash and e["status"] != "superseded"
+                       and not _reserved_owned_by_other(e)), None)
     if target is None:
         nt = _norm(title)
         target = next((e for e in entries.values()
-                       if e["kind"] == kind and _norm(e["title"]) == nt and e["status"] != "superseded"), None)
+                       if e["kind"] == kind and _norm(e["title"]) == nt and e["status"] != "superseded"
+                       and not _reserved_owned_by_other(e)), None)
 
     prov = {"actor": actor, "at": now, "verified": verified, "evidence": evidence_r or None, "commit": commit}
     if target is not None:

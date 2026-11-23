@@ -48,9 +48,11 @@ def test_locked_code_is_undecipherable_without_key(installed, cli):
 
 def test_lock_refuses_secret_files(installed, cli):
     (installed["project"] / ".env").write_text("TOKEN=abc123\n")
-    r = cli("lock", "--all")
-    assert ".env" not in cli.json("locked")["files"]
-    assert (installed["project"] / ".env").exists()  # never encrypted/removed
+    cli("lock", "--all", "--yes")
+    files = cli.json("locked")["files"]
+    assert ".env" not in files  # secret file never encrypted
+    assert ".gitignore" not in files  # git's own config never encrypted
+    assert (installed["project"] / ".env").exists() and (installed["project"] / ".env.avenc").exists() is False
 
 
 def test_unlock_wrong_agent_rejected(installed, cli):
@@ -74,7 +76,7 @@ def test_lock_survives_restart_and_verify(installed, cli):
 def test_unlock_permanently_stops_encrypting(installed, cli):
     project = installed["project"]
     cli("lock", "calc/core.py")
-    cli("unlock", "--permanently")
+    cli("unlock", "--permanently", "--yes")
     assert (project / "calc" / "core.py").exists()
     assert not (project / "calc" / "core.py.avenc").exists()
     assert cli.json("locked")["locked"] == 0
@@ -84,3 +86,65 @@ def test_unlock_permanently_stops_encrypting(installed, cli):
 def test_lock_warns_about_plaintext_already_in_history(installed, cli):
     r = cli("lock", "calc/core.py")  # the fixture committed calc/core.py in plaintext
     assert "already committed in plaintext" in r.stdout
+
+
+def test_lock_all_requires_confirmation(installed, cli):
+    r = cli("lock", "--all", check=False)
+    assert r.returncode == 5 and "--yes" in r.stderr
+
+
+def test_gitignore_escapes_glob_metacharacters(installed, cli):
+    project = installed["project"]
+    weird = project / "src" / "[id].ts"
+    weird.parent.mkdir(exist_ok=True)
+    weird.write_text("export const x = 1\n")
+    cli("lock", "src/[id].ts")
+    cli("unlock")  # plaintext back on disk
+    import subprocess
+    # the restored plaintext must still be git-ignored despite the [] in its name
+    r = subprocess.run(["git", "-C", str(project), "check-ignore", "src/[id].ts"], capture_output=True)
+    assert r.returncode == 0, "plaintext with glob chars in name is not ignored -> would be committed"
+    gi = (project / ".gitignore").read_text()
+    assert "/src/\\[id\\].ts" in gi
+
+
+def test_gitignore_unterminated_block_is_not_touched(installed, cli):
+    project = installed["project"]
+    from agentvault.locker import GITIGNORE_BEGIN
+    (project / ".gitignore").write_text(f"*.log\n!keep.log\nbuild/\n{GITIGNORE_BEGIN}\n")  # no END marker
+    cli("lock", "calc/core.py")
+    gi = (project / ".gitignore").read_text()
+    assert "*.log" in gi and "!keep.log" in gi and "build/" in gi  # user's rules preserved verbatim
+
+
+def test_rotation_preserves_encrypted_source(installed, cli):
+    """revoke --rotate must re-encrypt locked working-tree files, never orphan them."""
+    project = installed["project"]
+    original = (project / "calc" / "core.py").read_bytes()
+    cli("lock", "calc/core.py", "calc/cli.py")
+    cli("revoke", "codex", "--rotate", "--yes")
+    assert cli("verify").returncode == 0  # locked files re-encrypted under the new key
+    cli("unlock")
+    assert (project / "calc" / "core.py").read_bytes() == original
+    assert cli("--agent", "claude-code", "unlock", check=False).returncode in (0, 2)  # other agents still work
+
+
+def test_remove_and_purge_refuse_to_destroy_locked_source(installed, cli, env):
+    cli("lock", "calc/core.py")
+    pid = cli.json("locked")  # ensure locked
+    r = cli("projects", "--remove", installed["project"].name if False else
+            cli.json("status")["project"], "--yes", check=False)
+    assert r.returncode == 5 and "undecryptable" in r.stderr
+    r = cli("uninstall", "--purge", "--yes", check=False)
+    assert r.returncode == 5 and "undecryptable" in r.stderr and env["home"].exists()
+    assert "Removed agent integrations" not in r.stdout  # refused before touching anything
+    # after unlocking, purge is allowed
+    cli("unlock")
+    assert cli("uninstall", "--purge", "--yes").returncode == 0
+    assert not env["home"].exists()
+
+
+def test_unlock_permanently_requires_confirmation(installed, cli):
+    cli("lock", "calc/core.py")
+    r = cli("unlock", "--permanently", check=False)
+    assert r.returncode == 5

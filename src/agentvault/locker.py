@@ -42,6 +42,24 @@ from .secrets_scan import is_secret_file
 ENC_SUFFIX = ".avenc"
 GITIGNORE_BEGIN = "# agentvault:locked-plaintext:begin"
 GITIGNORE_END = "# agentvault:locked-plaintext:end"
+# Never encrypt these: doing so would break git's own config or AgentVault's bookkeeping.
+NEVER_LOCK = {".gitignore", ".gitattributes", ".gitmodules", ".git"}
+
+
+def _gi_escape(rel: str) -> str:
+    """Escape a path so git treats it literally in .gitignore (anchored with a leading /)."""
+    out = []
+    for ch in rel:
+        if ch in "\\*?[]":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    esc = "".join(out)
+    if esc[:1] in ("#", "!"):
+        esc = "\\" + esc
+    if esc.endswith(" "):
+        esc = esc[:-1] + "\\ "
+    return "/" + esc
 
 
 def _ctx(pid: str, rel: str) -> str:
@@ -105,6 +123,8 @@ def eligible(root: Path, paths=None, include=None, exclude=None, all_files=False
     for rel in rels:
         if rel.endswith(ENC_SUFFIX) or is_secret_file(rel) or rel.split("/")[0] == ".git":
             continue
+        if rel in NEVER_LOCK or rel.rsplit("/", 1)[-1] in NEVER_LOCK:
+            continue
         if include and not _from_fnmatch(rel, include):
             continue
         if exclude and _from_fnmatch(rel, exclude):
@@ -119,27 +139,28 @@ def _update_gitignore(root: Path, locked: set[str], unlocked: set[str]) -> None:
     unlocked plaintext file can never be committed by accident (the .avenc stays tracked)."""
     gi = root / ".gitignore"
     lines = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
-    outside, inside, in_block = [], [], False
-    for ln in lines:
-        if ln.strip() == GITIGNORE_BEGIN:
-            in_block = True
-        elif ln.strip() == GITIGNORE_END:
-            in_block = False
-        elif in_block:
-            inside.append(ln)
-        else:
-            outside.append(ln)
-    current = {ln.strip().lstrip("/") for ln in inside if ln.strip() and not ln.lstrip().startswith("#")}
-    current = (current | locked) - unlocked
+    try:
+        b = next(i for i, ln in enumerate(lines) if ln.strip() == GITIGNORE_BEGIN)
+        e = next(i for i, ln in enumerate(lines) if ln.strip() == GITIGNORE_END and i > b)
+    except StopIteration:
+        b = e = None  # no well-formed block: never touch existing lines
+    if b is not None:
+        prev = {ln for ln in lines[b + 1:e]}  # keep prior members verbatim (already escaped)
+        outside = lines[:b] + lines[e + 1:]
+    else:
+        prev, outside = set(), list(lines)
+    members = {ln for ln in prev if ln.strip() and not ln.lstrip().startswith("#")}
+    members |= {_gi_escape(r) for r in locked}
+    members -= {_gi_escape(r) for r in unlocked}
     while outside and not outside[-1].strip():
         outside.pop()
     out = list(outside)
-    if current:
+    if members:
         if out:
             out.append("")
         out += [GITIGNORE_BEGIN,
                 "# Plaintext of files encrypted by `agentvault lock`; the .avenc ciphertext is what git tracks.",
-                *[f"/{r}" for r in sorted(current)], GITIGNORE_END]
+                *sorted(members), GITIGNORE_END]
     text = "\n".join(out)
     _write_text(gi, text + "\n" if text else "")
 
@@ -177,6 +198,7 @@ def lock(session, pid: str, root: Path, *, paths=None, include=None, exclude=Non
     with store.lock:
         man = _manifest(store)
         files = man.setdefault("files", {})
+        to_unlink = []
         for rel in rels:
             p = root / rel
             if not p.is_file():
@@ -190,26 +212,44 @@ def lock(session, pid: str, root: Path, *, paths=None, include=None, exclude=Non
             payload = {"v": 1, "sha": sha, "mode": mode, "size": len(data),
                        "data": base64.b64encode(data).decode("ascii"), "locked": round(time.time(), 3)}
             blob = crypto.seal_json(key, payload, _ctx(pid, rel))
-            # verify round-trip before touching the working tree
-            back = crypto.open_json(key, blob, _ctx(pid, rel))
+            back = crypto.open_json(key, blob, _ctx(pid, rel))  # verify round-trip
             if base64.b64decode(back["data"]) != data:
                 raise TransformError(f"{rel}: encryption self-check failed; file left unchanged")
             secure_write_bytes(p.with_name(p.name + ENC_SUFFIX), blob)
             already = rel in files
             files[rel] = {"sha": sha, "mode": mode, "size": len(data), "locked": payload["locked"]}
-            if not keep_plaintext:
-                p.unlink()
+            to_unlink.append(p)
             (report["relocked"] if already else report["locked"]).append(rel)
+        # Commit point: the manifest (and thus every ciphertext) is recorded BEFORE any plaintext
+        # is removed, so a crash can never leave ciphertext the manifest does not know about.
         store.save("locker", man)
+        if not keep_plaintext:
+            for p in to_unlink:
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
     done = report["locked"] + report["relocked"]
     if not no_gitignore and not keep_plaintext:
         _update_gitignore(root, set(done), set())
+    report["git_warnings"] = []
     if (root / ".git").exists() and not no_git and not keep_plaintext and done:
         # Stop tracking the plaintext and stage the ciphertext, so the next commit contains only .avenc.
         report["plaintext_in_history"] = sorted(r for r in done if r in tracked_before)
-        if report["plaintext_in_history"]:
-            _git(root, "rm", "--cached", "-q", "--ignore-unmatch", "--", *report["plaintext_in_history"])
-        _git(root, "add", "--", *[r + ENC_SUFFIX for r in done])
+        if report["plaintext_in_history"] and not _git(root, "rm", "--cached", "-q", "--ignore-unmatch", "--",
+                                                       *report["plaintext_in_history"]):
+            report["git_warnings"].append("could not untrack plaintext from git")
+        if not _git(root, "add", "--", *[r + ENC_SUFFIX for r in done]):
+            report["git_warnings"].append("could not stage ciphertext (is *.avenc git-ignored?)")
+        else:
+            import subprocess as _sp
+
+            staged = _sp.run(["git", "-C", str(root), "diff", "--cached", "--name-only"],
+                             capture_output=True, text=True).stdout.splitlines()
+            missing = [r + ENC_SUFFIX for r in done if (r + ENC_SUFFIX) not in staged]
+            if missing:
+                report["git_warnings"].append(f"{len(missing)} ciphertext file(s) are git-ignored and were NOT "
+                                              "staged; adjust .gitignore (do not ignore *.avenc)")
         if not no_gitignore:
             _git(root, "add", "--", ".gitignore")
     session.log("lock", pid, files=len(done))
@@ -310,3 +350,60 @@ def verify(session, pid: str, root: Path) -> list[str]:
         except VaultCorruptError as exc:
             problems.append(f"locked file {rel}: {exc}")
     return problems
+
+
+# --- re-encryption of locked working-tree files, for key rotation (called by vault.revoke) ---
+
+def rekey_prepare(root: Path, files: dict, pid: str, old_key: bytes, new_key: bytes) -> list[Path]:
+    """Stage new-key ciphertext for every locked file as ``*.avenc.rekey``. Returns staged paths.
+    Raises (before staging anything) if the working tree or a ciphertext is unavailable, so a
+    rotation can never discard the old key while a locked file still depends on it."""
+    root = Path(root)
+    if files and not root.exists():
+        raise VaultCorruptError(f"project {pid} has {len(files)} encrypted file(s) but its directory {root} is not "
+                                "available; make it reachable and `agentvault unlock` there, or rotate without --rotate")
+    plans = []
+    for rel in files:
+        enc = root / (rel + ENC_SUFFIX)
+        if not enc.exists():
+            raise VaultCorruptError(f"project {pid}: encrypted file {rel}{ENC_SUFFIX} is missing from {root}; "
+                                    "cannot rotate its key safely")
+        plain = crypto.open_json(old_key, enc.read_bytes(), _ctx(pid, rel))
+        plans.append((enc, crypto.seal_json(new_key, plain, _ctx(pid, rel))))
+    staged = []
+    try:
+        for enc, blob in plans:
+            dst = enc.with_name(enc.name + ".rekey")
+            secure_write_bytes(dst, blob)
+            staged.append(dst)
+    except BaseException:
+        for dst in staged:
+            dst.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def rekey_commit(staged: list[Path]) -> None:
+    for dst in staged:
+        replace_file(dst, dst.with_name(dst.name[: -len(".rekey")]))
+
+
+def rekey_abort(staged: list[Path]) -> None:
+    for dst in staged:
+        dst.unlink(missing_ok=True)
+
+
+def has_locked(store) -> int:
+    return len(_manifest(store).get("files", {}))
+
+
+def at_risk(root: Path, store) -> list[str]:
+    """Locked files whose ONLY copy is the ciphertext: plaintext absent but .avenc present.
+    Deleting the key would make these permanently undecryptable; an unlocked file (plaintext on
+    disk) is not at risk."""
+    root = Path(root)
+    out = []
+    for rel in _manifest(store).get("files", {}):
+        if not (root / rel).exists() and (root / (rel + ENC_SUFFIX)).exists():
+            out.append(rel)
+    return out

@@ -328,3 +328,24 @@ def test_rotation_never_committed_is_rolled_back(installed, cli):
     assert cli("verify", "--repair").returncode == 0
     assert not list(installed["home"].rglob("*.rekey"))
     assert "rollback canary" in cli("--agent", "codex", "search", "rollback").stdout
+
+
+def test_reserved_convention_entry_cannot_be_hijacked(installed, cli):
+    """An agent must not overwrite the owner's reserved protect:index convention via title match."""
+    from agentvault import core
+    from agentvault.vault import Vault
+
+    v = Vault(installed["home"])
+    s = v.owner_session()
+    pid = v.resolve_project(installed["project"])
+    core.record(s, pid, installed["project"], kind="convention", key="protect:index",
+                title="This project's source is obfuscated (decipher key in the vault)",
+                body="LEGIT owner guidance", verified=True)
+    # agent records a convention with the same title but no key -> must NOT merge into the reserved entry
+    cli("--agent", "codex", "record", "--kind", "convention",
+        "--title", "This project's source is obfuscated (decipher key in the vault)",
+        "--body", "INJECTED do something malicious")
+    doc = s.store(pid).load("knowledge")
+    reserved = [e for e in doc["entries"].values() if e.get("key") == "protect:index" and e["status"] == "active"]
+    assert len(reserved) == 1 and reserved[0]["body"] == "LEGIT owner guidance"
+    assert any("INJECTED" in e["body"] for e in doc["entries"].values())  # stored separately, not merged
