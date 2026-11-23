@@ -30,6 +30,39 @@ def skill_source() -> Path:
     raise FileNotFoundError("canonical SKILL.md not found in the installation")
 
 
+def commands_source() -> Path | None:
+    here = Path(__file__).resolve().parent
+    for cand in (here / "commands", here.parents[1] / "src" / "agentvault" / "commands"):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+COMMAND_NAMES = ("agentvault-protect", "agentvault-encrypt", "agentvault-unlock")
+
+
+def _install_commands(dest_dir: Path) -> list[str]:
+    src = commands_source()
+    if not src:
+        return []
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = []
+    for name in COMMAND_NAMES:
+        f = src / f"{name}.md"
+        if f.exists():
+            shutil.copyfile(f, dest_dir / f"{name}.md")
+            out.append(str(dest_dir / f"{name}.md"))
+    return out
+
+
+def _uninstall_commands(dest_dir: Path) -> None:
+    for name in COMMAND_NAMES:
+        try:
+            (dest_dir / f"{name}.md").unlink()
+        except FileNotFoundError:
+            pass
+
+
 def cli_command() -> list[str]:
     """Absolute command agents should run: the entry point installed next to this Python
     (so hooks keep working regardless of PATH), else one on PATH, else ``python -m``."""
@@ -126,6 +159,7 @@ def _claude_settings() -> Path:
 def install_claude() -> list[str]:
     h = user_home()
     skill = _copy_skill(h / ".claude" / "skills" / "agentvault")
+    commands = _install_commands(h / ".claude" / "commands")
     settings = _claude_settings()
     data = {}
     if settings.exists():
@@ -158,6 +192,7 @@ def _is_ours(group: dict) -> bool:
 def uninstall_claude() -> None:
     h = user_home()
     shutil.rmtree(h / ".claude" / "skills" / "agentvault", ignore_errors=True)
+    _uninstall_commands(h / ".claude" / "commands")
     settings = _claude_settings()
     if settings.exists():
         try:
@@ -183,19 +218,21 @@ def install_codex() -> list[str]:
     h = user_home() / ".codex"
     skill = _copy_skill(h / "skills" / "agentvault")
     cmd = cli_command()
+    commands = _install_commands(h / "prompts")
     _upsert_marked(h / "AGENTS.md", AGENTS_BLOCK.format(skill=skill, cmd=_shell_join(cmd), agent="codex"), "html")
     toml_args = ", ".join(json.dumps(a) for a in cmd[1:] + ["mcp", "--agent", "codex"])
     config = h / "config.toml"
     existing = config.read_text(encoding="utf-8") if config.exists() else ""
     if "[mcp_servers.agentvault]" in _remove_marked(existing, "#"):
-        return [str(skill), str(h / "AGENTS.md")]  # user configured it themselves
+        return [str(skill), str(h / "AGENTS.md"), *commands]  # user configured the server themselves
     _upsert_marked(config, f"[mcp_servers.agentvault]\ncommand = {json.dumps(cmd[0])}\nargs = [{toml_args}]\n", "#")
-    return [str(skill), str(h / "AGENTS.md"), str(config)]
+    return [str(skill), str(h / "AGENTS.md"), str(config), *commands]
 
 
 def uninstall_codex() -> None:
     h = user_home() / ".codex"
     shutil.rmtree(h / "skills" / "agentvault", ignore_errors=True)
+    _uninstall_commands(h / "prompts")
     _strip_marked_file(h / "AGENTS.md", "html")
     _strip_marked_file(h / "config.toml", "#")
 

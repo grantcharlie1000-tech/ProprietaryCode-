@@ -1,4 +1,11 @@
-# Optional source protection
+# Source protection: encryption and obfuscation
+
+AgentVault protects source code two ways. **Encryption** (`agentvault lock`) makes files unreadable
+without the key. **Obfuscation** (`agentvault protect`, and the `/agentvault-protect` slash command)
+makes code hard to read but still runnable, with a private decipher key for authorised agents. This
+page covers both; encryption is summarised at the end.
+
+## Obfuscation (`agentvault protect`)
 
 `agentvault protect` is an **explicit, opt-in** tool for projects you own or are authorised to
 transform. It produces a version of your source that is harder to read casually. Behaviour,
@@ -19,6 +26,29 @@ shared copy, never as your only protection for secrets. Secrets do not belong in
 | All-or-nothing | Everything is built and verified in a staging directory. On any failure nothing is applied and the snapshot is discarded. |
 | No traps | Only semantics-preserving renames and strips. No runtime checks, licence locks, time bombs, network calls or new dependencies are ever introduced. |
 | Edits are never discarded | `restore` puts back unmodified files byte-exact. A Python file edited after protection gets its original names back with the edits kept, or the restore reports a conflict. Other edited files are left alone unless you pass `--force-snapshot`. |
+
+## The techniques you asked for, and how AgentVault handles each
+
+| Technique | Development-time effect | Runtime impact | In AgentVault |
+|---|---|---|---|
+| Identifier obfuscation | Replace descriptive names with meaningless ones | None | ✅ Python: provably function-local names only (safe); public API/params/attributes untouched |
+| Comment stripping | Remove explanations, TODOs, notes | None | ✅ Python and JS/TS (licence/directive comments kept) |
+| Source minification | Collapse formatting / whitespace | None | ✅ Python (via AST re-emit) and JS blank-line/whitespace removal |
+| Generated code | Visible source is generator output | Usually none | ✅ Supported as a build step: `protect --out build/…` in your release pipeline |
+| Custom programming language / DSL | Components in a proprietary DSL | Depends on compiler | 📝 Documented, not built (compiler overhead/fragility) |
+| AST transformations | Restructure while preserving behaviour | Potentially none | ✅ Every Python transform is a verified AST rewrite |
+| Compile-time metaprogramming | Macros make behaviour hard to trace | Usually none | 📝 Language-native; for compiled languages prefer stripped release builds |
+| Module restructuring | Move logic so relationships are unclear | Depends | ❌ Not done automatically (cannot be proven safe without whole-program analysis) |
+| Data representation changes | Replace intuitive structures | May affect performance | ❌ Not done (risks behaviour/perf) |
+| Control-flow obfuscation | Make execution paths hard to follow | Often adds overhead | ❌ Deliberately not done (hurts performance and debuggability) |
+| Build-time transformations | Obfuscated output from a clear internal form | Potentially none | ✅ `protect --out` is exactly this |
+| Private semantic index | Searchable map of symbols/relationships for authorised agents | None | ✅ The vault's knowledge + identifier mappings = the **decipher key** |
+
+AgentVault implements the techniques whose runtime impact is **none** and that can be made
+**provably reversible and behaviour-preserving**. It deliberately omits control-flow obfuscation and
+data-representation changes, which add runtime overhead, and anything that could become a hidden
+runtime failure. The guiding rule you set: *never make the code impossible to read with the vault —
+only hard without it.*
 
 ## Techniques: research summary and what is implemented
 
@@ -69,3 +99,27 @@ agentvault restore --yes --force-snapshot      # discard edits made after protec
 - `.js`, `.mjs` and `.cjs` output is additionally checked with `node --check` when Node.js is installed. TypeScript is checked by
   token-stream equality only.
 - Re-protecting an already protected tree is not supported. Restore first.
+
+## Encryption (`agentvault lock`) — the stronger option
+
+Where obfuscation makes code *hard* to read, encryption makes it *impossible* to read without the key.
+
+```bash
+agentvault lock src/            # encrypt all source under src/ to *.avenc, remove plaintext
+agentvault lock --all           # every tracked file (except secret files)
+agentvault locked               # what is encrypted; whether any plaintext is exposed
+agentvault unlock               # decrypt everything back for editing (authenticated)
+agentvault unlock --permanently # stop encrypting: remove ciphertext, un-ignore plaintext
+```
+
+- Each file becomes an AES-256-GCM envelope (`<file>.avenc`) that embeds the plaintext's SHA-256, mode
+  and size. The plaintext is removed from the working tree and added to `.gitignore`; the ciphertext is
+  staged, so a commit contains only ciphertext. Pushed to any host, the code is unreadable without the key.
+- The project key is random per project and protected by the vault's master key (OS keychain / passphrase /
+  file) and the one-time recovery key — "the base knowledge of the key".
+- Decryption is authenticated: a tampered or truncated file, or the wrong key, is rejected, never
+  silently mis-decrypted.
+- Secret files (`.env`, `*.pem`, …) are never encrypted or removed.
+- Limitation: to edit or run the code you must unlock it, which needs the key; and plaintext already in
+  git history stays readable (publish only ciphertext from a fresh repository). This is confidentiality
+  at rest and in transit, not protection from a process holding the unlocked key.

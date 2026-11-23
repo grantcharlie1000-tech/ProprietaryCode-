@@ -1,31 +1,40 @@
 # AgentVault
 
-**Private, encrypted, persistent knowledge of your codebases for the AI coding agents you authorise. One skill for Claude Code, Codex, Cursor and any MCP client.**
+**Make your source code proprietary — encrypt it or obfuscate it — and give the AI coding agents you authorise private, persistent knowledge of it. One skill for Claude Code, Codex, Cursor and any MCP client.**
 
-Coding agents forget your project every session. They re-read the same files, re-learn the same
-conventions and repeat the same mistakes. AgentVault gives them a shared long-term memory per
-project: architecture, symbols and dependency graphs, conventions, decisions, build/debug
-instructions, known failure modes and verified discoveries. The memory is **encrypted at rest and
-stored outside the repository**, so it never lands in a commit, a fork or a PR.
+AgentVault protects your code two ways and keeps a private, encrypted knowledge vault **outside the
+repository** so your agents still understand it:
 
-- **One canonical skill.** [`SKILL.md`](SKILL.md) is installed for every supported agent. All agents
-  share one local vault through one CLI/MCP interface and one permission model.
+- **🔒 Encrypt — `agentvault lock`.** Replaces files with AES-256-GCM ciphertext (`*.avenc`) and removes
+  the plaintext. Without the key the code is **undecipherable** — safe to commit, push, fork or back up.
+  `agentvault unlock` restores it exactly. This is the strongest protection.
+- **🫥 Obfuscate — `agentvault protect`** (or the `/agentvault-protect` slash command). Renames local
+  identifiers, strips comments and minifies, so the visible source is **hard to read but still runs**.
+  A private **decipher key** (identifier mappings + a byte-exact canonical copy) stays in the vault for
+  your authorised agents, so it is *never impossible to read with the vault — only hard without it*.
+  Behaviour-preserving, verified against your tests, and fully reversible with `agentvault restore`.
+- **🧠 Private agent knowledge.** Architecture, symbols and dependency graphs, conventions, decisions,
+  build/debug commands, known failure modes and verified discoveries — encrypted, deduplicated, provenance-
+  and confidence-tracked, flagged stale when code changes, and served to agents as a ranked, token-budgeted
+  digest. It is what keeps obfuscated code understandable to the agents you trust.
+
+Other properties:
+
+- **One canonical skill.** [`SKILL.md`](SKILL.md) plus slash commands are installed for every supported
+  agent. All agents share one local vault through one CLI/MCP interface and one permission model.
 - **Local-first.** No cloud account, API key, subscription or hosted backend. Python 3.10+ and the
   `cryptography` package are all it needs.
-- **Encrypted per project.** AES-256-GCM, a random key per project, and per-agent grants that unwrap only
-  the projects an agent was authorised for. OS keychain, passphrase or file key storage. Recovery key,
-  encrypted backups, tamper-evident audit log.
-- **Accurate, not chatty.** Knowledge is deduplicated, carries provenance and confidence, is flagged
-  stale when the code it describes changes, and is retrieved as a ranked, token-budgeted digest.
-- **Optional source protection.** Explicit opt-in, verified, reversible transformations
-  (identifier renaming, comment/docstring stripping, minification). The mappings and a byte-exact canonical
-  copy stay in the vault. Your tests must pass before anything is applied.
+- **Per-project keys and per-agent grants.** A random key per project; each agent unwraps only the projects
+  it was authorised for. OS keychain, passphrase or file key storage. One-time recovery key, encrypted
+  backups, tamper-evident audit log.
 
-> **Honest limitation:** any program running as *your* OS user can, in principle, read what you
-> can, including the vault's key material when the OS keychain or key file is unlocked for you.
-> AgentVault's agent permissions stop honest agents from overreaching, give you revocation and an
-> audit trail, and keep knowledge out of repositories and backups in plaintext. They are **not** a
-> sandbox against a malicious process or an administrator. See [docs/SECURITY.md](docs/SECURITY.md).
+> **Honest limitations.** Encryption makes code undecipherable *without the key* — but to edit or run it
+> you unlock with the key, and any program running as *your* OS user can read what you can while the
+> keystore is unlocked. Obfuscation raises the cost of reading code; it is not DRM and the running
+> behaviour stays observable. AgentVault's agent permissions stop honest agents from overreaching, give
+> you revocation and an audit trail, and keep code and knowledge out of repositories and backups in
+> plaintext. They are **not** a sandbox against a malicious process or an administrator.
+> See [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 
@@ -92,6 +101,17 @@ agentvault sync
 Claude Code also gets a `SessionStart` hook that injects a short project brief, and a `Stop` hook that
 incrementally re-indexes. Codex and Cursor get the skill plus the MCP server.
 
+## Slash commands (Claude Code, Codex)
+
+`agentvault install` also installs ready-made commands so you can protect a codebase in one step:
+
+- **`/agentvault-protect`** — walk the codebase, make it proprietary and hard to read (reversible
+  obfuscation), build the decipher key for your agents, then brief you on what changed.
+- **`/agentvault-encrypt`** — encrypt chosen files so they cannot be read without your key.
+- **`/agentvault-unlock`** — decrypt locked files back to editable source.
+
+(For Codex these are installed as prompts in `~/.codex/prompts/`.)
+
 ## Commands
 
 | Command | What it does |
@@ -100,6 +120,9 @@ incrementally re-indexes. Codex and Cursor get the skill plus the MCP server.
 | `agentvault init [PATH]` | Register an existing project, then index it. Knowledge stays outside the repo. |
 | `agentvault new NAME [--git] [--github [--private]]` | Scaffold a new project. Optionally runs `git init`, and creates a GitHub repo through `gh` only when you pass `--github`. |
 | `agentvault status` | Vault, keystore, adapters, project knowledge and index summary. |
+| `agentvault lock [paths] [--all]` | **Encrypt** source files (AES-256-GCM) to `*.avenc`; removes and git-ignores the plaintext. Unreadable without the key. |
+| `agentvault unlock [paths] [--permanently]` | **Decrypt** locked files back to editable source (authenticated). |
+| `agentvault locked` | List encrypted files and whether any plaintext is currently exposed. |
 | `agentvault sync [--full]` | Incremental index: symbols, imports, dependency/call graph, build commands. Flags stale knowledge. |
 | `agentvault context TASK [--paths ...] [--budget N]` | Ranked, token-budgeted knowledge + relevant code + dependencies. |
 | `agentvault record --kind K --title T --body B [--verified --evidence E] [--key K]` | Record knowledge. Deduplicated, versioned, secrets redacted. |
@@ -107,7 +130,7 @@ incrementally re-indexes. Codex and Cursor get the skill plus the MCP server.
 | `agentvault graph SYMBOL` / `graph --file PATH` | Approximate execution paths / file imports and importers. |
 | `agentvault protect --out DIR` / `--in-place --yes` | **Opt-in** reversible source protection, verified with `--test-cmd` and `--bench-cmd`. |
 | `agentvault restore [--run ID] [--to DIR] --yes` | Restore canonical source: byte-exact, and edits made after protection are kept. |
-| `agentvault reveal FILE` | Show a protected file with its original names and comments. |
+| `agentvault reveal FILE` | Show an obfuscated file with its original names and comments (the decipher key). |
 | `agentvault verify [--repair]` | Check every encrypted file, snapshot, agent grant and the audit chain. |
 | `agentvault backup create\|verify\|restore` | Encrypted, integrity-checked backups. Restore on a new machine with the recovery key. |
 | `agentvault recover --recovery-key K` | Regain owner access if the keychain or key file is lost. |

@@ -178,6 +178,8 @@ def mark_stale(doc: dict, root: Path, changed: set[str] | None = None) -> list[s
         for p, h in e["file_hashes"].items():
             if changed is not None and p not in changed:
                 continue
+            if not (root / p).exists() and (root / (p + ".avenc")).exists():
+                continue  # encrypted at rest, not changed
             if file_hash(root, p) != h:
                 e["stale"] = True
                 flagged.append(e["id"])

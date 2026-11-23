@@ -17,7 +17,7 @@ from .errors import AuthError, VaultCorruptError
 from .locking import FileLock
 from .paths import keep_previous, replace_file, secure_mkdir, secure_write_bytes
 
-DOCS = ("knowledge", "index", "protect")
+DOCS = ("knowledge", "index", "protect", "locker")
 ROTATION_MARKER = "rotation.json"
 
 
@@ -62,7 +62,8 @@ class ProjectStore:
             if name == "knowledge":
                 raise VaultCorruptError(f"knowledge file for project {self.pid} is missing; "
                                         "run `agentvault verify` / restore from backup")
-            return {"schema": 1, "files": {}, "commands": {}} if name == "index" else {"schema": 1, "runs": []}
+            return {"index": {"schema": 1, "files": {}, "commands": {}},
+                    "locker": {"schema": 1, "files": {}}}.get(name, {"schema": 1, "runs": []})
         try:
             return crypto.open_json(self.key, f.read_bytes(), self._ctx(name))
         except VaultCorruptError as exc:

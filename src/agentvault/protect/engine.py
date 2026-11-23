@@ -169,7 +169,8 @@ def protect(session, pid: str, root: Path, *, out: Path | None = None, in_place:
                      "new_size": len(new), **meta}
     if dry_run:
         return {"dry_run": True, "files": {k: {"lang": v["lang"], "renames": sum(len(m) for m in v["renames"].values())}
-                                           for k, v in plan.items()}, "skipped": skipped}
+                                           for k, v in plan.items()}, "skipped": skipped,
+                "summary": f"would obfuscate {len(plan)} file(s), skip {len(skipped)}"}
     if not plan:
         raise TransformError("nothing to transform (no eligible Python/JavaScript files)")
 
@@ -225,21 +226,79 @@ def protect(session, pid: str, root: Path, *, out: Path | None = None, in_place:
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
+    renames_total = sum(sum(len(m) for m in v.get("renames", {}).values()) for v in plan.values())
+    by_lang: dict[str, int] = {}
+    for v in plan.values():
+        by_lang[v["lang"]] = by_lang.get(v["lang"], 0) + 1
+    techniques = {
+        "identifier_obfuscation": {"files": sum(1 for v in plan.values() if v.get("renames")),
+                                   "identifiers_renamed": renames_total, "runtime_impact": "none"},
+        "comment_stripping": {"files": len(plan), "runtime_impact": "none"},
+        "source_minification": {"files": len(plan), "runtime_impact": "none"},
+        "ast_transformation": {"files": sum(1 for v in plan.values() if v["lang"] == "python"),
+                               "runtime_impact": "none"},
+        "docstring_stripping": {"files": sum(1 for v in plan.values() if v.get("docstrings_stripped")),
+                                "enabled": strip_docstrings, "runtime_impact": "none"},
+        "private_semantic_index": {"stored": "encrypted vault", "runtime_impact": "none"},
+    }
     run = {"id": run_id, "status": "applied", "created": time.time(), "mode": "in-place" if in_place else "copy",
            "target": str(target), "files": plan, "skipped": skipped, "verification": verification,
+           "languages": by_lang, "techniques": techniques,
            "options": {"rename": rename, "strip_docstrings": strip_docstrings, "languages": sorted(languages)}}
     store.update("protect", lambda d: d["runs"].append(run))
-    from .. import core
-
-    core.record(session, pid, root, kind="mapping", key=f"protect:{run_id}",
-                title=f"Source protection run {run_id} ({run['mode']}, {len(plan)} files)",
-                body=f"Files under {target} were transformed (comments stripped"
-                     f"{', docstrings removed' if strip_docstrings else ''}{', local identifiers renamed' if rename else ''}). "
-                     f"Canonical originals and identifier mappings are in the vault. Use `agentvault reveal <file>` to "
-                     f"read a protected file with original names and `agentvault restore --run {run_id}` to restore.",
-                verified=bool(verification), evidence=str(verification) or None, tags=["protection"])
+    _record_decipher_key(session, pid, root, run)
     session.log("protect", pid, run=run_id, files=len(plan), mode=run["mode"])
     return run
+
+
+def _record_decipher_key(session, pid, root, run) -> None:
+    """Record the agent-facing 'decipher key': what was obfuscated and how to read it. This is
+    what keeps obfuscated code easy for authorised agents and hard for everyone else."""
+    from .. import core
+
+    t = run["techniques"]
+    core.record(session, pid, root, kind="mapping", key=f"protect:{run['id']}",
+                title=f"Obfuscation run {run['id']} ({run['mode']}, {len(run['files'])} files)",
+                body=(f"Techniques: {t['identifier_obfuscation']['identifiers_renamed']} local identifiers renamed "
+                      f"across {t['identifier_obfuscation']['files']} files, comments stripped"
+                      f"{', docstrings removed' if run['options']['strip_docstrings'] else ''}, source minified. "
+                      "The code still runs and is readable, just hard. Original names, comments and byte-exact "
+                      "canonical source are in this vault. Agents: `agentvault reveal <file>` shows a file with its "
+                      f"original names/comments. Owner: `agentvault restore --run {run['id']} --yes` restores source."),
+                verified=bool(run["verification"]), evidence=str(run["verification"]) or None,
+                tags=["protection", "decipher-key"])
+    active = [r for r in session.store(pid).load("protect").get("runs", []) if r.get("status") == "applied"]
+    core.record(session, pid, root, kind="convention", key="protect:index",
+                title="This project's source is obfuscated (decipher key in the vault)",
+                body=("Visible source deliberately uses meaningless local identifiers and has no comments "
+                      f"({len(active)} obfuscation run(s) applied). This is intended, not a bug: do NOT 'clean up' or "
+                      "rename these identifiers. To understand a file use `agentvault reveal <path>` (original names + "
+                      "comments) and `agentvault context <task>`. The decipher key (identifier mappings + canonical "
+                      "source) is stored encrypted here and is available only to authorised agents."),
+                verified=True, confidence=0.98, tags=["protection", "decipher-key"])
+
+
+def brief(run: dict) -> str:
+    """Human-readable brief of what a protection run changed (shown to the user)."""
+    t = run["techniques"]
+    langs = ", ".join(f"{k} {v}" for k, v in run["languages"].items())
+    lines = [f"Obfuscation run {run['id']} — {run['mode']} -> {run['target']}",
+             f"  files transformed  : {len(run['files'])}  ({langs})",
+             f"  identifiers renamed: {t['identifier_obfuscation']['identifiers_renamed']} "
+             "(function-local names only; public API, params and attributes unchanged)",
+             "  comments stripped  : yes" + ("    docstrings removed: yes"
+                                             if run['options']['strip_docstrings'] else ""),
+             "  source minified    : yes    runtime impact: none (behaviour-preserving)"]
+    if run.get("skipped"):
+        lines.append(f"  skipped (unsafe to transform): {len(run['skipped'])} file(s)")
+    for k, v in run["verification"].items():
+        lines.append(f"  verified {k}: {v}")
+    lines += ["",
+              "  Decipher key for your authorised agents (stored encrypted in the vault, NOT in the repo):",
+              "    identifier mappings + byte-exact canonical source.",
+              '    agents read it with:  agentvault reveal <file>   and   agentvault context "<task>"',
+              f"  Restore readable source anytime:  agentvault restore --run {run['id']} --yes"]
+    return "\n".join(lines)
 
 
 def _git_ignored(root: Path, path: Path) -> bool:

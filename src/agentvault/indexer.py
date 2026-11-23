@@ -213,6 +213,9 @@ def sync(root: Path, index: dict, full: bool = False) -> dict:
     changed, removed = [], []
     for rel in list(files):
         if rel not in cur_set:
+            if (root / (rel + ".avenc")).exists():
+                files[rel]["locked"] = True  # encrypted at rest: keep what we learned about it
+                continue
             del files[rel]
             removed.append(rel)
     for rel in current:
@@ -222,6 +225,8 @@ def sync(root: Path, index: dict, full: bool = False) -> dict:
         except OSError:
             continue
         old = files.get(rel)
+        if old:
+            old.pop("locked", None)
         if not full and old and old.get("mtime") == st.st_mtime_ns and old.get("size") == st.st_size:
             continue
         if st.st_size > MAX_FILE:

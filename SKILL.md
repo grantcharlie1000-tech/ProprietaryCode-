@@ -1,20 +1,47 @@
 ---
 name: agentvault
-description: Private, encrypted, persistent knowledge of the user's codebases, shared by all their authorised coding agents (Claude Code, Codex, Cursor, MCP clients). Use at the start of any non-trivial coding task in a project to load architecture, conventions, decisions, build/test commands and known failure modes, and after verified work to record what you learned. Also use when the user mentions AgentVault, project memory or knowledge, protected/obfuscated source, or restoring canonical source.
+description: Make a user's source code proprietary and protect it, and give their authorised coding agents (Claude Code, Codex, Cursor, MCP clients) private persistent knowledge of it. Two protections: encryption (`agentvault lock` — ciphertext that is unreadable without the key) and obfuscation (`agentvault protect` / the `/agentvault-protect` command — code made hard to read but still runnable, with a private decipher key for agents). Plus an encrypted knowledge vault outside the repo (architecture, conventions, decisions, build/test commands, failure modes). Use when the user wants to protect, encrypt, lock, obfuscate or make their code proprietary; to unlock/restore/reveal it; at the start of a non-trivial task to load project knowledge; and after verified work to record what you learned.
 ---
 
 # AgentVault
 
-AgentVault keeps an **encrypted knowledge vault outside the repository** for each project the
-user owns. Every authorised agent on this machine shares the same vault through the `agentvault`
-CLI (or the `agentvault` MCP server). Use it so you do not rediscover the codebase every session,
-and so what you learn persists for the next agent.
+AgentVault does two things, both backed by one encrypted vault that lives **outside the repository**:
+
+1. **Protect the source code itself**, so it is proprietary and hard (or impossible) for others to read:
+   - **Encrypt — `agentvault lock`**: replaces files with AES-256-GCM ciphertext (`*.avenc`) and removes
+     the plaintext. Without the key the code is **undecipherable**. `agentvault unlock` reverses it.
+     This is the strongest protection; use it for code at rest or in a repo you must share.
+   - **Obfuscate — `agentvault protect`** (and the `/agentvault-protect` slash command): renames local
+     identifiers, strips comments and minifies, so the code is **hard to read but still runs**. A private
+     **decipher key** (identifier mappings + byte-exact canonical source) is kept in the vault for
+     authorised agents. This never makes code impossible to read for someone with the vault — only hard
+     for everyone else. `agentvault restore` brings back the original source.
+2. **Give authorised agents private knowledge** of the project (architecture, conventions, decisions,
+   build/test commands, known failures, discoveries), encrypted and never committed to the repo, so you
+   do not rediscover the codebase each session and so obfuscated code stays understandable to you.
 
 Your agent identity is normally set for you (`AGENTVAULT_AGENT`, or the MCP server's `--agent`).
 If it is not, add `--agent <name>` to every command: `claude-code`, `codex`, `cursor`, or the
-name the user authorised. Never run commands as the owner on the user's behalf unless asked.
+name the user authorised. Never run owner-only commands (`protect`, `restore`, `authorize`, `revoke`,
+`backup`, `install`) on the user's behalf unless asked; when asked, add `--owner`.
 
-## Workflow (do this automatically, without being reminded)
+## Protecting code on request
+
+When the user asks to make code proprietary, protected, obfuscated, hard to read, or encrypted:
+
+- **"encrypt / lock / make unreadable without a key"** → `agentvault lock [paths]` (plaintext is removed
+  and git-ignored; ciphertext is safe to commit). Reverse with `agentvault unlock`. In Claude Code the
+  `/agentvault-encrypt` and `/agentvault-unlock` commands wrap this.
+- **"obfuscate / make hard to read / proprietary but still runnable"** → run the obfuscation workflow:
+  verify it is a project (`agentvault status`, else `agentvault init`), ensure a clean git tree, then
+  `agentvault --owner protect --in-place --yes --test-cmd "<tests>"`. It is behaviour-preserving,
+  verified against the tests, and reversible. In Claude Code use the **`/agentvault-protect`** command,
+  which does this and then briefs the user. Afterwards tell the user what changed and that the decipher
+  key lives in the vault (`agentvault reveal <file>`, `agentvault context`, `agentvault restore`).
+- To read obfuscated code yourself, use `agentvault reveal <file>` (original names and comments).
+  Never "tidy up" meaningless identifiers in obfuscated files — that is intentional; the mapping restores them.
+
+## Knowledge workflow (do this automatically, without being reminded)
 
 1. **Identify the project.** Run commands from inside the project directory. If
    `agentvault status` says the directory is not a registered project, continue normally and tell

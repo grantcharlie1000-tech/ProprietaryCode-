@@ -264,7 +264,7 @@ def test_protect_copy_verified_and_restore_exact(installed, cli, env):
     r = cli("protect", "--out", out, "--strip-docstrings", "--test-cmd", _pytest_cmd(),
             "--bench-cmd", f'"{sys.executable}" bench.py',
             "--perf-tolerance", "0.5", "--bench-runs", "2")
-    assert "applied" in r.stdout and "tests: passed" in r.stdout
+    assert "Obfuscation run" in r.stdout and "verified tests: passed" in r.stdout
     # repository untouched
     after = {p: p.read_bytes() for p in project.rglob("*") if p.is_file() and ".git" not in p.parts}
     assert before == after
@@ -366,3 +366,22 @@ def test_protected_agentvault_passes_its_own_tests(tmp_path):
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests,
                         "-k", "not restarts and not via_sync"], env=env, cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
+
+
+def test_obfuscation_brief_and_decipher_key(installed, cli):
+    r = cli("--owner", "protect", "--in-place", "--yes", "--test-cmd", _pytest_cmd())
+    assert "Obfuscation run" in r.stdout and "identifiers renamed:" in r.stdout
+    assert "Decipher key" in r.stdout and "agentvault reveal" in r.stdout
+    # the standing "do not clean up" convention is recorded and always surfaces in context
+    ctx = cli("--agent", "codex", "context", "edit the cart total").stdout
+    assert "obfuscated" in ctx.lower() and "decipher key" in ctx.lower()
+    # and the per-run decipher-key mapping is searchable
+    assert "Obfuscation run" in cli("--agent", "codex", "search", "decipher key").stdout
+
+
+def test_protect_requires_owner_but_runs_with_owner_flag(installed, cli):
+    r = cli("protect", "--out", "/tmp/nope", check=False, extra_env={"AGENTVAULT_AGENT": "claude-code"})
+    assert r.returncode == 3 and "owner" in r.stderr
+    r = cli("--owner", "protect", "--out", str(installed["tmp"] / "dryrun"), "--dry-run",
+            extra_env={"AGENTVAULT_AGENT": "claude-code"})
+    assert r.returncode == 0

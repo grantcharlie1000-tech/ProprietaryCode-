@@ -160,6 +160,7 @@ def status(session: Session, pid: str) -> dict:
         "symbols": sum(len(f.get("symbols", [])) for f in index.get("files", {}).values()),
         "last_sync": index.get("updated"),
         "protected_runs": len(store.load("protect").get("runs", [])),
+        "locked_files": len(store.load("locker").get("files", {})),
         "access": sorted(session.scopes_for(pid)),
         "actor": session.actor,
     }

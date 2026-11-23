@@ -81,3 +81,15 @@ def test_new_project_with_git(installed, cli, env):
     cli("new", "fresh", "--directory", target, "--git", cwd=env["tmp"])
     assert (target / ".git").is_dir()
     assert cli.json("status", cwd=target)["name"] == "fresh"
+
+
+def test_slash_commands_installed_and_removed(env, cli):
+    cli("install")
+    cmds = env["user"] / ".claude" / "commands"
+    for name in ("agentvault-protect", "agentvault-encrypt", "agentvault-unlock"):
+        assert (cmds / f"{name}.md").exists()
+    assert "decipher key" in (cmds / "agentvault-protect.md").read_text().lower()
+    assert (env["user"] / ".codex" / "prompts" / "agentvault-protect.md").exists()
+    cli("uninstall")
+    assert not (cmds / "agentvault-protect.md").exists()
+    assert not (env["user"] / ".codex" / "prompts" / "agentvault-protect.md").exists()

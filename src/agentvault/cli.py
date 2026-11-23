@@ -34,16 +34,20 @@ def _vault(args) -> Vault:
 def _owner(args):
     """Owner-only commands refuse to run under an agent identity, so an agent cannot
     administer the vault by accident (see SECURITY.md for the same-OS-user limitation)."""
-    agent = args.agent or os.environ.get("AGENTVAULT_AGENT")
-    if agent:
-        _vault(args).audit.record(f"agent:{agent}", args.cmd, ok=False, reason="owner-only command")
-        raise AuthError(f"'{args.cmd}' is an owner-only command and cannot run as agent '{agent}'"
-                        " (unset AGENTVAULT_AGENT to act as the owner)")
+    if not getattr(args, "owner", False):
+        agent = args.agent or os.environ.get("AGENTVAULT_AGENT")
+        if agent:
+            _vault(args).audit.record(f"agent:{agent}", args.cmd, ok=False, reason="owner-only command")
+            raise AuthError(f"'{args.cmd}' is an owner-only command and cannot run as agent '{agent}' "
+                            "(pass --owner, or unset AGENTVAULT_AGENT, to act as the owner)")
     return _vault(args).owner_session()
 
 
 def _session(args, vault: Vault | None = None):
-    return (vault or _vault(args)).session(args.agent)
+    v = vault or _vault(args)
+    if getattr(args, "owner", False):
+        return v.owner_session()
+    return v.session(args.agent)
 
 
 def _project(args, session) -> tuple[str, Path]:
@@ -62,8 +66,8 @@ def _confirm(args, prompt: str) -> bool:
 # ----------------------------------------------------------------------------- install / uninstall
 
 def cmd_install(args) -> int:
-    if args.agent or os.environ.get("AGENTVAULT_AGENT"):
-        raise AuthError("install is an owner-only command; unset AGENTVAULT_AGENT")
+    if not args.owner and (args.agent or os.environ.get("AGENTVAULT_AGENT")):
+        raise AuthError("install is an owner-only command; pass --owner or unset AGENTVAULT_AGENT")
     v = _vault(args)
     git_root = find_git_root(Path.cwd())
     if git_root and is_within(v.home, git_root):
@@ -115,8 +119,8 @@ def cmd_install(args) -> int:
 
 
 def cmd_uninstall(args) -> int:
-    if args.agent or os.environ.get("AGENTVAULT_AGENT"):
-        raise AuthError("uninstall is an owner-only command; unset AGENTVAULT_AGENT")
+    if not args.owner and (args.agent or os.environ.get("AGENTVAULT_AGENT")):
+        raise AuthError("uninstall is an owner-only command; pass --owner or unset AGENTVAULT_AGENT")
     v = _vault(args)
     if args.purge and not v.installed():
         raise AgentVaultError(f"{v.home} does not look like an AgentVault vault; refusing to delete it")
@@ -229,6 +233,7 @@ def cmd_status(args) -> int:
                   f"knowledge: {info['entries']} entries ({info['stale']} stale, {info['unverified']} unverified) "
                   + " ".join(f"{k}={n}" for k, n in sorted(info['kinds'].items())),
                   f"index:     {info['indexed_files']} files, {info['symbols']} symbols, last sync {last}",
+                  f"encrypted:  {info['locked_files']} source file(s) locked (AES-256-GCM)",
                   f"protection runs: {info['protected_runs']}"]
     else:
         lines.append("project:   (current directory is not a registered project — run `agentvault init`)")
@@ -324,6 +329,65 @@ def cmd_graph(args) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------------- encryption (front-line)
+
+def cmd_lock(args) -> int:
+    from . import locker
+
+    session = _session(args)
+    pid, root = _project(args, session)
+    rep = locker.lock(session, pid, root, paths=args.paths, include=args.include, exclude=args.exclude,
+                      all_files=args.all, keep_plaintext=args.keep_plaintext, no_gitignore=args.no_gitignore,
+                      no_git=args.no_git, dry_run=args.dry_run)
+    if args.json or args.dry_run:
+        out(args, rep)
+        return 0
+    n = len(rep["locked"]) + len(rep["relocked"])
+    print(f"encrypted {n} file(s) with AES-256-GCM -> *.avenc"
+          + ("" if args.keep_plaintext else "; plaintext removed from the working tree"))
+    if not args.keep_plaintext and not args.no_gitignore:
+        print("  plaintext paths are git-ignored; ciphertext is staged - commit it with `git commit`")
+    if rep["plaintext_in_history"]:
+        print(f"  ! WARNING: {len(rep['plaintext_in_history'])} file(s) were already committed in plaintext. Encryption "
+              "protects future commits only;\n    earlier commits still contain readable code. To publish only "
+              "ciphertext, push to a NEW repository or rewrite history (e.g. git filter-repo).")
+    print("  without the key the ciphertext cannot be decrypted. Unlock to edit: `agentvault unlock`.")
+    return 0
+
+
+def cmd_unlock(args) -> int:
+    from . import locker
+
+    session = _session(args)
+    pid, root = _project(args, session)
+    rep = locker.unlock(session, pid, root, paths=args.paths, include=args.include, exclude=args.exclude,
+                        permanently=args.permanently, confirm_overwrite=args.yes)
+    msg = f"decrypted {len(rep['unlocked'])} file(s) (authenticated; content hashes verified)"
+    if not args.permanently and rep["unlocked"]:
+        msg += "\n  plaintext stays git-ignored; ciphertext unchanged. Re-encrypt edits with `agentvault lock`."
+    if rep["skipped"]:
+        msg += f"\n  ! {len(rep['skipped'])} skipped: a different plaintext exists (use --yes to overwrite): " \
+               + ", ".join(rep["skipped"][:8])
+    if rep["missing_ciphertext"]:
+        msg += f"\n  ! {len(rep['missing_ciphertext'])} locked file(s) have no ciphertext in this tree"
+    out(args, rep, msg)
+    return 0
+
+
+def cmd_locked(args) -> int:
+    from . import locker
+
+    session = _session(args)
+    pid, root = _project(args, session)
+    st = locker.status(session, pid, root)
+    text = f"{st['locked']} file(s) encrypted; ciphertext present for {st['ciphertext_present']}"
+    if st["plaintext_exposed"]:
+        text += f"\n  ! plaintext currently on disk for {len(st['plaintext_exposed'])}: " \
+                + ", ".join(st["plaintext_exposed"][:8]) + " (run `agentvault lock` to re-encrypt)"
+    out(args, st, text)
+    return 0
+
+
 # ----------------------------------------------------------------------------- protection
 
 def cmd_protect(args) -> int:
@@ -339,12 +403,7 @@ def cmd_protect(args) -> int:
     if args.json or args.dry_run:
         out(args, run)
         return 0
-    print(f"protection run {run['id']} applied ({run['mode']}) → {run['target']}")
-    print(f"  {len(run['files'])} files transformed, {len(run['skipped'])} skipped")
-    for k, v in run["verification"].items():
-        print(f"  {k}: {v}")
-    print(f"  canonical source + mappings stored encrypted in the vault; restore with "
-          f"`agentvault restore --run {run['id']} --yes`")
+    print(engine.brief(run))
     return 0
 
 
@@ -395,6 +454,14 @@ def cmd_verify(args) -> int:
                 notes.append(f"project {pid}: repaired {', '.join(fixed)} from previous generation")
                 session.log("repair", pid, docs=fixed)
         p = store.verify()
+        try:
+            from . import locker
+
+            root_p = Path(reg["projects"][pid].get("root", ""))
+            if root_p.exists():
+                p += locker.verify(session, pid, root_p)
+        except AgentVaultError as exc:
+            p.append(str(exc))
         try:
             p += engine.verify_runs(store)
         except AgentVaultError as exc:
@@ -538,7 +605,7 @@ def cmd_audit(args) -> int:
 def cmd_mcp(args) -> int:
     from .mcp_server import serve
 
-    if not (args.agent or os.environ.get("AGENTVAULT_AGENT")):
+    if not args.owner and not (args.agent or os.environ.get("AGENTVAULT_AGENT")):
         raise AuthError("the MCP server must run as an authorised agent: `agentvault mcp --agent NAME` "
                         "(it never runs with owner rights)")
     serve(args.agent, Path(args.home) if args.home else None)
@@ -579,10 +646,11 @@ def cmd_mcp_config(args) -> int:
 # ----------------------------------------------------------------------------- parser
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agentvault", description="Private, encrypted, persistent codebase knowledge for AI coding agents.")
+    p = argparse.ArgumentParser(prog="agentvault", description="Encrypt your source code so it cannot be read without your key; plus private, encrypted project knowledge for your AI coding agents.")
     p.add_argument("--version", action="version", version=f"agentvault {__version__}")
     p.add_argument("--home", help="vault location (default: per-OS user data dir or $AGENTVAULT_HOME)")
     p.add_argument("--agent", help="act as this authorised agent (default: $AGENTVAULT_AGENT, else owner)")
+    p.add_argument("--owner", action="store_true", help="act as the vault owner, ignoring any agent identity")
     p.add_argument("--project", help="project name or id (default: detect from current directory)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
@@ -590,6 +658,8 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--home", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     common.add_argument("--agent", default=argparse.SUPPRESS, help="act as this authorised agent")
+    common.add_argument("--owner", action="store_true", default=argparse.SUPPRESS,
+                        help="act as the vault owner, ignoring any agent identity")
     common.add_argument("--project", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
@@ -620,6 +690,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--remove", metavar="PROJECT")
     sp.add_argument("--yes", action="store_true")
     add("status", cmd_status, "show vault and project status")
+    sp = add("lock", cmd_lock, "ENCRYPT source files (AES-256-GCM): unreadable without your key")
+    sp.add_argument("paths", nargs="*", help="files or directories (default: all source files)")
+    sp.add_argument("--include", nargs="*", help="glob(s) to include, e.g. '*.py' 'src/*'")
+    sp.add_argument("--exclude", nargs="*", help="glob(s) to exclude")
+    sp.add_argument("--all", action="store_true", help="every tracked file, not only recognised source")
+    sp.add_argument("--keep-plaintext", action="store_true", help="write ciphertext but keep the plaintext")
+    sp.add_argument("--no-gitignore", action="store_true", help="do not add plaintext paths to .gitignore")
+    sp.add_argument("--no-git", action="store_true", help="do not untrack plaintext / stage ciphertext in git")
+    sp.add_argument("--dry-run", action="store_true")
+    sp = add("unlock", cmd_unlock, "DECRYPT locked files (requires the key)")
+    sp.add_argument("paths", nargs="*")
+    sp.add_argument("--include", nargs="*")
+    sp.add_argument("--exclude", nargs="*")
+    sp.add_argument("--permanently", action="store_true",
+                    help="stop encrypting these files: remove ciphertext and un-ignore the plaintext")
+    sp.add_argument("--yes", action="store_true", help="overwrite a differing plaintext already on disk")
+    add("locked", cmd_locked, "show which files are encrypted and whether plaintext is exposed")
     sp = add("sync", cmd_sync, "incrementally index the project and flag stale knowledge")
     sp.add_argument("--full", action="store_true")
     sp = add("context", cmd_context, "print the most relevant knowledge for a task (token-budgeted)")
