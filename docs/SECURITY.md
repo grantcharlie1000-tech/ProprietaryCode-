@@ -46,16 +46,39 @@ defends against, how, and where its protection ends.
   grants of the remaining agents. Key material copied earlier then no longer decrypts current data.
 - Every access, denial and administrative action is appended to the audit log
   (`agentvault audit`, `agentvault audit --verify`).
+- `install` grants detected agents `read,write` on all current and future projects for a zero-configuration
+  start. Use `--no-authorize` and per-project `authorize --projects` grants if you want least privilege.
+  Re-running `install` never re-grants an agent you revoked.
+- Key rotation is crash-safe. Re-encrypted files are staged first, the registry update is the commit point,
+  and an interrupted rotation completes or rolls back automatically on the next access or on `verify --repair`.
+
+**What the agent layer is and is not.** Read and write scopes for one project share that project's key,
+so *read-only* is enforced by the tool, not by cryptography. Agent identity is *declared* by the caller
+(`--agent`, `AGENTVAULT_AGENT`, MCP `--agent`), and tokens live in the same per-user directory as the vault.
+A command run without an agent identity acts as the owner when the keystore is unlocked for that user.
+This is why Claude Code gets `AGENTVAULT_AGENT` set and why the MCP server refuses to start without
+`--agent`. Grants give cooperating agents isolation, revocation and attribution. They are not
+authentication against processes that run as you.
+
+**Stored prompt injection.** Knowledge written by one agent is shown to others. Context output is
+framed as *data, not instructions*, labels every entry with its author (`by agent:codex`) and with
+`unverified`/`STALE` flags, and reserves `auto:` and `protect:` keys for the indexer and the owner. Agents
+are told in `SKILL.md` to treat entries as hints to verify. Review entries from agents you trust less with
+`agentvault show`, and retire bad ones with `agentvault forget`.
 
 ## Secret-exposure safeguards
 
-- Knowledge is scanned before it is stored. Private keys, cloud and API tokens (AWS, GitHub,
-  Anthropic, OpenAI, Slack, Google, Stripe), JWTs, credentials embedded in URLs, and high-entropy values
-  assigned to `password`/`token`/`secret` variables are redacted. The CLI reports each redaction.
+- Knowledge is scanned before it is stored: titles, bodies, evidence, tags, symbols and keys. Private keys,
+  cloud and API tokens (AWS, GitHub, Anthropic, OpenAI, Slack, Google, Stripe), JWTs, Bearer and Basic
+  credentials, credentials embedded in URLs, and high-entropy values assigned to `password`/`pwd`/`token`/`secret`/…
+  variables are redacted, and the CLI reports each redaction. Detection is pattern-based and best-effort.
 - The indexer skips conventional secret files: `.env*`, `*.pem`, `*.key`, keystores, `.npmrc`, `.netrc`, and others.
 - Protection never transforms secret files or tests.
 - The vault, tokens and backups use owner-only permissions (0700/0600 on POSIX). On Windows they rely on
-  the per-user ACL of `%LOCALAPPDATA%`.
+  the per-user ACL of `%LOCALAPPDATA%`. If you point `AGENTVAULT_HOME` elsewhere on Windows, restrict that
+  folder's ACL yourself.
+- The recovery key can be given through a prompt, stdin (`--recovery-key -`) or `AGENTVAULT_RECOVERY_KEY`.
+  Avoid passing it as a plain argument, because arguments are visible in shell history and `ps`.
 - `.gitignore` templates exclude `*.avf`, `*.avbak` and `*.avtoken`.
 
 ## Threat model

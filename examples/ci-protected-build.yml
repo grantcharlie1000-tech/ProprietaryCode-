@@ -1,0 +1,17 @@
+# Example release job (runs on YOUR machine/runner that holds the vault, e.g. a self-hosted runner).
+# The repository keeps canonical source; only the build output is transformed.
+name: protected-release
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - run: agentvault init --no-sync
+      - run: >
+          agentvault protect --out "$RUNNER_TEMP/protected"
+          --test-cmd "python -m pytest -q"
+          --bench-cmd "python bench.py" --perf-tolerance 0.10
+      - run: tar -czf protected.tgz -C "$RUNNER_TEMP/protected" .
+      - uses: actions/upload-artifact@v4
+        with: { name: protected-build, path: protected.tgz }
