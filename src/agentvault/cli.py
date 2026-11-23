@@ -31,6 +31,17 @@ def _vault(args) -> Vault:
     return Vault(Path(args.home) if args.home else None)
 
 
+def _owner(args):
+    """Owner-only commands refuse to run under an agent identity, so an agent cannot
+    administer the vault by accident (see SECURITY.md for the same-OS-user limitation)."""
+    agent = args.agent or os.environ.get("AGENTVAULT_AGENT")
+    if agent:
+        _vault(args).audit.record(f"agent:{agent}", args.cmd, ok=False, reason="owner-only command")
+        raise AuthError(f"'{args.cmd}' is an owner-only command and cannot run as agent '{agent}'"
+                        " (unset AGENTVAULT_AGENT to act as the owner)")
+    return _vault(args).owner_session()
+
+
 def _session(args, vault: Vault | None = None):
     return (vault or _vault(args)).session(args.agent)
 
@@ -51,6 +62,8 @@ def _confirm(args, prompt: str) -> bool:
 # ----------------------------------------------------------------------------- install / uninstall
 
 def cmd_install(args) -> int:
+    if args.agent or os.environ.get("AGENTVAULT_AGENT"):
+        raise AuthError("install is an owner-only command; unset AGENTVAULT_AGENT")
     v = _vault(args)
     git_root = find_git_root(Path.cwd())
     if git_root and is_within(v.home, git_root):
@@ -99,6 +112,8 @@ def cmd_install(args) -> int:
 
 
 def cmd_uninstall(args) -> int:
+    if args.agent or os.environ.get("AGENTVAULT_AGENT"):
+        raise AuthError("uninstall is an owner-only command; unset AGENTVAULT_AGENT")
     v = _vault(args)
     for a in adapters.ADAPTERS:
         adapters.INSTALLERS[a][1]()
@@ -118,8 +133,8 @@ def cmd_uninstall(args) -> int:
 # ----------------------------------------------------------------------------- projects
 
 def cmd_init(args) -> int:
-    v = _vault(args)
-    session = v.owner_session()
+    session = _owner(args)
+    v = session.vault
     root = Path(args.path).resolve() if args.path else v.project_root_guess()
     pid, created = session.register_project(root, args.name)
     print(f"{'Registered' if created else 'Already registered'} project {session.project_name(pid)} [{pid}] at {root}")
@@ -135,8 +150,8 @@ def cmd_init(args) -> int:
 
 
 def cmd_new(args) -> int:
-    v = _vault(args)
-    session = v.owner_session()
+    session = _owner(args)
+    v = session.vault
     root = Path(args.directory or args.name).resolve()
     if root.exists() and any(root.iterdir()):
         raise AgentVaultError(f"{root} exists and is not empty")
@@ -168,6 +183,7 @@ def cmd_projects(args) -> int:
     session = _session(args)
     projects = session.list_projects()
     if args.remove:
+        session = _owner(args)
         pid = session.require_project(explicit=args.remove)
         session.remove_project(pid, confirm=_confirm(args, f"Delete all knowledge for project {pid}?"))
         print(f"Removed project {pid}")
@@ -299,7 +315,7 @@ def cmd_graph(args) -> int:
 def cmd_protect(args) -> int:
     from .protect import engine
 
-    session = _vault(args).owner_session()
+    session = _owner(args)
     pid, root = _project(args, session)
     run = engine.protect(session, pid, root, out=Path(args.out) if args.out else None, in_place=args.in_place,
                          confirm=args.yes, test_cmd=args.test_cmd, bench_cmd=args.bench_cmd,
@@ -321,7 +337,7 @@ def cmd_protect(args) -> int:
 def cmd_restore(args) -> int:
     from .protect import engine
 
-    session = _vault(args).owner_session()
+    session = _owner(args)
     pid, _ = _project(args, session)
     rep = engine.restore(session, pid, run_id=args.run, target=Path(args.to) if args.to else None,
                          confirm=args.yes, force_snapshot=args.force_snapshot)
@@ -348,7 +364,7 @@ def cmd_verify(args) -> int:
     problems, notes = [], []
     if not v.installed():
         raise NotInstalledError(f"no vault at {v.home}")
-    session = v.owner_session()
+    session = _owner(args)
     reg = v.load_registry(session.mk)  # raises VaultCorruptError if bad
     notes.append(f"registry ok ({len(reg['projects'])} projects, {len(reg['agents'])} agents)")
     for pid in reg["projects"]:
@@ -384,21 +400,21 @@ def cmd_verify(args) -> int:
 def cmd_backup(args) -> int:
     v = _vault(args)
     if args.action == "create":
-        session = v.owner_session()
+        session = _owner(args)
         path = backup.create(v, session.mk, Path(args.out) if args.out else None)
         print(f"encrypted backup written to {path}")
         return 0
     if args.action == "verify":
         mk = None
         if v.installed() and not args.recovery_key:
-            mk = v.owner_session().mk
+            mk = _owner(args).mk
         info = backup.verify(Path(args.file), args.recovery_key, mk)
         out(args, info, f"backup OK: {info['files']} files, created {info['created']}")
         return 0
     if args.action == "restore":
         mk = None
         if v.installed() and not args.recovery_key:
-            mk = v.owner_session().mk
+            mk = _owner(args).mk
         backend = args.keystore if args.keystore != "auto" else choose_default_backend()
         info = backup.restore(v, Path(args.file), args.recovery_key, mk, backend=backend,
                               force=args.force, confirm=args.yes)
@@ -420,8 +436,8 @@ def cmd_recover(args) -> int:
 
 
 def cmd_keystore(args) -> int:
-    v = _vault(args)
-    session = v.owner_session()
+    session = _owner(args)
+    v = session.vault
     v.keystore.set_backend(session.mk, args.backend)
     session.log("keystore-change", backend=args.backend)
     print(f"owner key now protected by: {args.backend}")
@@ -429,7 +445,7 @@ def cmd_keystore(args) -> int:
 
 
 def cmd_authorize(args) -> int:
-    session = _vault(args).owner_session()
+    session = _owner(args)
     projects = args.project_list or []
     if not projects and not args.all_projects:
         pid = session.vault.resolve_project(Path.cwd())
@@ -446,7 +462,7 @@ def cmd_authorize(args) -> int:
 
 
 def cmd_revoke(args) -> int:
-    session = _vault(args).owner_session()
+    session = _owner(args)
     pid = session.require_project(explicit=args.project) if args.project else None
     rotated = session.revoke(args.name, pid, rotate=args.rotate, confirm=args.yes)
     print(f"revoked '{args.name}'{' for project ' + pid if pid else ''}"
@@ -455,7 +471,7 @@ def cmd_revoke(args) -> int:
 
 
 def cmd_agents(args) -> int:
-    session = _vault(args).owner_session()
+    session = _owner(args)
     data = session.agents()
     out(args, data, "\n".join(f"{n}: scopes={','.join(a['scopes'])} projects="
                               f"{'ALL' if a['all_projects'] else len(a['projects'])}" for n, a in data.items())
@@ -524,9 +540,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--project", help="project name or id (default: detect from current directory)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+    # Global options are also accepted after the sub-command (e.g. `agentvault mcp --agent cursor`).
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--home", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument("--agent", default=argparse.SUPPRESS, help="act as this authorised agent")
+    common.add_argument("--project", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
     def add(name, fn, help_):
-        sp = sub.add_parser(name, help=help_, description=help_)
+        sp = sub.add_parser(name, help=help_, description=help_, parents=[common])
         sp.set_defaults(fn=fn)
         return sp
 

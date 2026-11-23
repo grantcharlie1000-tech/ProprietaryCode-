@@ -58,7 +58,7 @@ def record(session: Session, pid: str, root: Path | None, **kw) -> dict:
     store = session.store(pid, "write")
     kw.setdefault("commit", git_head(root) if root else None)
     res = store.update("knowledge", lambda doc: knowledge.record(doc, actor=session.actor, root=root, **kw))
-    session.log("record", pid, kind=kw.get("kind"), action=res["action"], entry=res["id"],
+    session.log("record", pid, kind=kw.get("kind"), result=res["action"], entry=res["id"],
                 redactions=len(res["redactions"]) or None)
     return res
 
@@ -103,12 +103,18 @@ def context(session: Session, pid: str, task: str, paths: list[str] | None = Non
 
     hits = knowledge.search(doc, task, paths=paths, limit=40, min_confidence=min_conf)
     shown = 0
+    reserve = 40  # room for the code section header / omission note
     if hits:
         add("## Knowledge")
         for _, e in hits:
-            if not add(knowledge.render_entry(e)):
+            block = knowledge.render_entry(e)
+            if used + knowledge.approx_tokens(block) > budget - reserve:
                 break
+            add(block)
             shown += 1
+        if len(hits) > shown:
+            add(f"_{len(hits) - shown} more matching entries omitted (budget {budget} tokens); "
+                "use `agentvault search` for more._")
     syms = _symbol_hits(index, task, paths)
     if syms and add("## Code"):
         for _, rel, s in syms:
@@ -127,9 +133,6 @@ def context(session: Session, pid: str, task: str, paths: list[str] | None = Non
                 lines.append(f"- {p}: imports {', '.join(imp[:6]) or '—'}; imported by {', '.join(rev[:6]) or '—'}")
         if lines:
             add("## Dependencies\n" + "\n".join(lines))
-    if len(hits) > shown:
-        add(f"_{len(hits) - shown} more matching entries omitted (budget {budget} tokens); "
-            "use `agentvault search` for more._")
     if not index.get("files"):
         add("_Code index is empty: run `agentvault sync`._")
     session.log("context", pid, entries=shown, budget=budget)

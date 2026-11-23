@@ -50,6 +50,8 @@ def list_files(root: Path) -> list[str]:
                 files.append(os.path.relpath(os.path.join(dp, fn), root).replace("\\", "/"))
     out = []
     for f in files:
+        if not (root / f).is_file():  # deleted but still in the git index
+            continue
         parts = f.split("/")
         if any(p in IGNORE_DIRS for p in parts[:-1]) or is_secret_file(f):
             continue
