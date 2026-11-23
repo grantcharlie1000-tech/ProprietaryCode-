@@ -27,7 +27,7 @@ dev = ["pytest>=7"]
 agentvault = "agentvault.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/grantcharlie1000-tech/AgentVault"
+Homepage = "https://github.com/grantcharlie1000-tech/ProprietaryCode-"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentvault"]
