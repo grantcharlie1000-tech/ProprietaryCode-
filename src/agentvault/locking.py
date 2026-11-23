@@ -40,9 +40,13 @@ class FileLock:
         self.path = Path(path)
         self.timeout = timeout
         self._held = False
+        self._depth = 0
         self._token = ""
 
     def acquire(self) -> None:
+        if self._held:  # re-entrant for the same FileLock instance
+            self._depth += 1
+            return
         deadline = time.monotonic() + self.timeout
         self.path.parent.mkdir(parents=True, exist_ok=True)
         while True:
@@ -91,6 +95,9 @@ class FileLock:
         return None
 
     def release(self) -> None:
+        if self._held and self._depth:
+            self._depth -= 1
+            return
         if self._held:
             if self._read_token() == self._token:  # never delete someone else's lock
                 try:

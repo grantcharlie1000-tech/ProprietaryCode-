@@ -118,6 +118,8 @@ def cmd_uninstall(args) -> int:
     if args.agent or os.environ.get("AGENTVAULT_AGENT"):
         raise AuthError("uninstall is an owner-only command; unset AGENTVAULT_AGENT")
     v = _vault(args)
+    if args.purge and not v.installed():
+        raise AgentVaultError(f"{v.home} does not look like an AgentVault vault; refusing to delete it")
     installed = adapters.ADAPTERS
     if v.installed():
         try:
@@ -380,6 +382,8 @@ def cmd_verify(args) -> int:
     session = _owner(args)
     reg = v.load_registry(session.mk)  # raises VaultCorruptError if bad
     notes.append(f"registry ok ({len(reg['projects'])} projects, {len(reg['agents'])} agents)")
+    if args.repair:
+        notes.append(f"re-derived {session.rewrite_grants()} agent grant(s) from the registry")
     for pid in reg["projects"]:
         store = session.store(pid, "write")
         if args.repair:
@@ -717,6 +721,9 @@ def main(argv: list[str] | None = None) -> int:
     except AgentVaultError as exc:
         print(f"agentvault: error: {exc}", file=sys.stderr)
         return exc.exit_code
+    except ValueError as exc:  # invalid input (bad path, reserved key, unknown kind, ...)
+        print(f"agentvault: error: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
 

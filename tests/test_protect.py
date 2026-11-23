@@ -225,9 +225,24 @@ def test_js_strip_preserves_behaviour(tmp_path):
     assert ra.stdout == rb.stdout
 
 
-def test_js_regex_after_paren_is_refused_and_directives_kept():
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_js_regex_after_control_header(tmp_path):
+    src = ("const op = '*';\nconst id = 7;\nif (op) /[/*+*/-]/.test(op) && console.log('m'); // c\n"
+           "if (op) /`/.test('`') && console.log('t');\nconst u = `http://example.com/${id}`; // c\n"
+           "const half = (1 + 2) / 3; // c\nconsole.log(u, half);\n")
+    out = js_tx.strip(src)
+    assert "// c" not in out
+    a, b = tmp_path / "a.js", tmp_path / "b.js"
+    a.write_text(src)
+    b.write_text(out)
+    ra = subprocess.run(["node", str(a)], capture_output=True, text=True)
+    rb = subprocess.run(["node", str(b)], capture_output=True, text=True)
+    assert ra.returncode == 0 and ra.stdout == rb.stdout
+
+
+def test_js_ambiguous_slash_after_brace_is_refused_and_directives_kept():
     with pytest.raises(ValueError, match="regular expression"):
-        js_tx.strip("if (op) /[/*+*/-]/.test(op) && f();\n")
+        js_tx.strip("function f(){}\n/ab/.test(x); // c\n")
     out = js_tx.strip("/// <reference path='a'/>\n// @ts-ignore\nx(/* @__PURE__ */ y()); // drop\nimport(/* webpackChunkName: 'a' */ 'a');\n")
     assert "<reference" in out and "@ts-ignore" in out and "@__PURE__" in out and "webpackChunkName" in out
     assert "drop" not in out

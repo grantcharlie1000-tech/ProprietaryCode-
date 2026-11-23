@@ -61,9 +61,11 @@ agentvault restore --yes --force-snapshot      # discard edits made after protec
 ## Limitations
 
 - Python obfuscation renames function locals only. Module-level names and public APIs stay readable.
-- JS/TS support is comment and blank-line stripping only. JSX/TSX are not transformed. A line where `/`
-  follows `)`, `]` or `}` and is followed by comment-like text is refused rather than guessed,
-  and that file is left unchanged.
+- JS/TS support is comment and blank-line stripping only. JSX/TSX are not transformed. The lexer decides
+  regex vs division like a JS tokenizer: after an `if`/`while`/`for` header `)` a regex follows, and after
+  other `)` and after `]` it is division. After `}`, block end and object-literal end cannot be told apart
+  without a parser, so a file with a `/` there followed by a string, template, regex or comment on the same
+  line is refused and left unchanged.
 - `.js`, `.mjs` and `.cjs` output is additionally checked with `node --check` when Node.js is installed. TypeScript is checked by
   token-stream equality only.
 - Re-protecting an already protected tree is not supported. Restore first.

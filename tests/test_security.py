@@ -256,8 +256,10 @@ def test_interrupted_rotation_self_heals(installed, cli):
         v._save_registry(s.mk, reg)
         # crash here: commit_rekey never ran
     assert list(installed["home"].rglob("*.rekey"))
+    r = cli("--agent", "codex", "search", "survives", check=False)  # agents never finish rotations
+    assert r.returncode == 4 and "key rotation" in r.stderr
+    assert cli("verify", "--repair").returncode == 0  # the owner completes it
     assert "survives crash" in cli("--agent", "codex", "search", "survives").stdout
-    assert cli("verify", "--repair").returncode == 0
     assert not list(installed["home"].rglob("*.rekey"))
 
 
@@ -275,3 +277,54 @@ def test_lock_is_never_stolen_from_live_holder(tmp_path):
     a.release()  # releasing again must not remove b's lock
     assert (tmp_path / "x.lock").exists()
     b.release()
+
+
+def _crash_after_commit_point(v, s, pid, write_grants):
+    """Run rotation phases up to (and including) the registry save, then 'crash'."""
+    from agentvault import crypto
+    from agentvault.store import ProjectStore
+
+    with v._registry_lock():
+        reg = v.load_registry(s.mk)
+        st = ProjectStore(v.projects_dir / pid, pid, crypto.b64d(reg["projects"][pid]["key"]), can_heal=True)
+        new = crypto.new_key()
+        st.prepare_rekey(new)
+        reg["projects"][pid]["key"] = crypto.b64e(new)
+        v._save_registry(s.mk, reg)
+        if write_grants:
+            for name, a in reg["agents"].items():
+                s._write_grant(name, a, reg)
+
+
+def test_agent_with_stale_grant_cannot_hijack_rotation(installed, cli):
+    """Reviewer scenario A/B: a non-owner session must never commit or abort a rotation."""
+    v = Vault(installed["home"])
+    s = v.owner_session()
+    pid = v.resolve_project(installed["project"])
+    cli("record", "--kind", "note", "--title", "rotation canary", "--body", "x")
+    _crash_after_commit_point(v, s, pid, write_grants=False)  # agents still hold the OLD key
+    # old-key agent can still read the not-yet-moved files, but must not touch the staged ones
+    assert "rotation canary" in cli("--agent", "codex", "search", "canary").stdout
+    assert list(installed["home"].rglob("*.rekey"))
+    assert "rotation canary" in cli("search", "canary").stdout  # owner heals (commits)
+    assert not list(installed["home"].rglob("*.rekey"))
+    assert cli("--agent", "codex", "search", "canary", check=False).returncode == 4  # grant now stale
+    assert cli("verify", "--repair").returncode == 0  # re-derives grants from the registry
+    assert "rotation canary" in cli("--agent", "codex", "search", "canary").stdout
+
+
+def test_rotation_never_committed_is_rolled_back(installed, cli):
+    from agentvault import crypto
+    from agentvault.store import ProjectStore
+
+    v = Vault(installed["home"])
+    s = v.owner_session()
+    pid = v.resolve_project(installed["project"])
+    cli("record", "--kind", "note", "--title", "rollback canary", "--body", "x")
+    reg = v.load_registry(s.mk)
+    st = ProjectStore(v.projects_dir / pid, pid, crypto.b64d(reg["projects"][pid]["key"]), can_heal=True)
+    st.prepare_rekey(crypto.new_key())  # crash before the registry was saved
+    assert "rollback canary" in cli("search", "rollback").stdout  # current files still valid
+    assert cli("verify", "--repair").returncode == 0
+    assert not list(installed["home"].rglob("*.rekey"))
+    assert "rollback canary" in cli("--agent", "codex", "search", "rollback").stdout

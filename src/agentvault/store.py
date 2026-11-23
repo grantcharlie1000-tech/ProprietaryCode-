@@ -7,6 +7,7 @@ key. Writes are atomic (temp file + rename) and the previous generation is kept 
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -17,14 +18,20 @@ from .locking import FileLock
 from .paths import keep_previous, replace_file, secure_mkdir, secure_write_bytes
 
 DOCS = ("knowledge", "index", "protect")
+ROTATION_MARKER = "rotation.json"
+
+
+def key_check(key: bytes) -> str:
+    return crypto.hmac_hex(key, b"agentvault-project-key-check")[:32]
 
 
 class ProjectStore:
-    def __init__(self, path: Path, pid: str, key: bytes, writable: bool = True):
+    def __init__(self, path: Path, pid: str, key: bytes, writable: bool = True, can_heal: bool = False):
         self.path = Path(path)
         self.pid = pid
         self.key = key
         self.writable = writable
+        self.can_heal = can_heal  # only sessions holding the *registry* key may finish a rotation
         self.lock = FileLock(self.path / ".lock")
 
     # ------------------------------------------------------------------ helpers
@@ -59,7 +66,13 @@ class ProjectStore:
         try:
             return crypto.open_json(self.key, f.read_bytes(), self._ctx(name))
         except VaultCorruptError as exc:
-            if self._pending() and self.finish_pending_rekey():
+            if self._pending() or (self.path / ROTATION_MARKER).exists():
+                if not self.can_heal:
+                    raise VaultCorruptError(
+                        f"project {self.pid} is in the middle of a key rotation; retry shortly "
+                        "(if it persists the owner should run `agentvault verify --repair`)") from None
+                with self.lock:  # waits for a rotation still in progress, then heals if needed
+                    self.finish_pending_rekey()
                 return crypto.open_json(self.key, f.read_bytes(), self._ctx(name))
             raise VaultCorruptError(
                 f"{f.name} of project {self.pid} failed integrity check ({exc}). The file was NOT "
@@ -160,6 +173,9 @@ class ProjectStore:
                 raise
             staged.append((p, crypto.seal(new_key, plain, ctx)))
         try:
+            # The marker records which key the staged files belong to; the registry decides.
+            secure_write_bytes(self.path / ROTATION_MARKER,
+                               json.dumps({"new": key_check(new_key), "old": key_check(self.key)}).encode())
             for p, blob in staged:
                 if blob:
                     secure_write_bytes(p.with_name(p.name + ".rekey"), blob)
@@ -176,6 +192,7 @@ class ProjectStore:
     def abort_rekey(self) -> None:
         for p in self._pending():
             p.unlink(missing_ok=True)
+        (self.path / ROTATION_MARKER).unlink(missing_ok=True)
 
     def commit_rekey(self, new_key: bytes) -> None:
         """Move staged files into place. Safe to repeat after a crash."""
@@ -186,31 +203,30 @@ class ProjectStore:
                 staged.unlink()
             else:
                 replace_file(staged, target)
+        (self.path / ROTATION_MARKER).unlink(missing_ok=True)
         self.key = new_key
 
     def finish_pending_rekey(self) -> bool:
-        """Recover from an interrupted rotation using the *current* registry key: staged files
-        that decrypt under it are committed, others (rotation never committed) are discarded."""
-        pending = self._pending()
-        if not pending:
+        """Complete or roll back an interrupted rotation. Must be called with the
+        authoritative (registry) key while holding ``self.lock``. The decision comes from the
+        marker: if the registry key is the rotation's *new* key, the commit point was reached
+        and staged files are moved into place; if it is the *old* key, they are discarded."""
+        marker = self.path / ROTATION_MARKER
+        if not marker.exists():
+            if self._pending():  # staged files without a marker: rotation never committed
+                self.abort_rekey()
+                return True
             return False
-        committed = False
-        for staged in pending:
-            name = staged.name[: -len(".rekey")]
-            data = staged.read_bytes()
-            if data == b"DROP":
-                continue
-            base = name[: -len(".prev")] if name.endswith(".prev") else name
-            doc = base[: -len(".avf")]
-            ctx = self._ctx(f"snapshot:{doc}") if staged.parent.name == "snapshots" else self._ctx(doc)
-            try:
-                crypto.open_sealed(self.key, data, ctx)
-                committed = True
-            except VaultCorruptError:
-                pass
-            break
-        if committed:
+        try:
+            info = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            info = {}
+        mine = key_check(self.key)
+        if info.get("new") == mine:
             self.commit_rekey(self.key)
-        else:
+        elif info.get("old") == mine:
             self.abort_rekey()
+        else:
+            raise VaultCorruptError(f"project {self.pid}: rotation marker does not match the registry key; "
+                                    "restore from backup")
         return True

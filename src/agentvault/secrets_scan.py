@@ -30,7 +30,7 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
 
 _ASSIGN = re.compile(
     r"(?i)\b([A-Za-z0-9_]*(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|token|private[_-]?key|access[_-]?key|credentials?|auth)[A-Za-z0-9_]*)"
-    r"(\s*[:=]\s*)([\"']?)([^\s\"',;]{8,})(\3)"
+    r"(\s*[:=]\s*)([\"']?)((?(3)[^\"'\n]{6,}|[^\s\"',;]{6,}))(\3)"
 )
 
 SECRET_FILE_GLOBS = [

@@ -49,8 +49,12 @@ defends against, how, and where its protection ends.
 - `install` grants detected agents `read,write` on all current and future projects for a zero-configuration
   start. Use `--no-authorize` and per-project `authorize --projects` grants if you want least privilege.
   Re-running `install` never re-grants an agent you revoked.
-- Key rotation is crash-safe. Re-encrypted files are staged first, the registry update is the commit point,
-  and an interrupted rotation completes or rolls back automatically on the next access or on `verify --repair`.
+- Key rotation is crash-safe. Re-encrypted files are staged first, together with a marker recording the
+  check values of the old and new keys. Saving the registry is the commit point, and only afterwards are the
+  revoked agent's grant deleted and the other grants re-derived. Only a session holding the *registry* key
+  (the owner) may finish or roll back an interrupted rotation, under the project lock, and the marker
+  decides which. An agent never commits or deletes staged files. `verify --repair` also re-derives every
+  grant from the registry.
 
 **What the agent layer is and is not.** Read and write scopes for one project share that project's key,
 so *read-only* is enforced by the tool, not by cryptography. Agent identity is *declared* by the caller

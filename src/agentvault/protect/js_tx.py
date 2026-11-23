@@ -29,6 +29,8 @@ def lex(src: str) -> list[tuple[str, str]]:
     toks: list[tuple[str, str]] = []
     i, n = 0, len(src)
     brace_stack: list[str] = []  # 'tmpl' marks a ${ opened inside a template
+    paren_stack: list[bool] = []  # True when the paren is an if/while/for/with header
+    last_paren_was_header = False
 
     def prev_sig():
         for t, v in reversed(toks):
@@ -84,6 +86,15 @@ def lex(src: str) -> list[tuple[str, str]]:
         if c == "`":
             j = read_template(i)
             toks.append(("tmpl", src[i:j])); i = j; continue
+        if c == "(":
+            sig = [(t, v) for t, v in toks[-6:] if t not in ("ws", "nl", "comment")]
+            is_header = bool(sig) and sig[-1][0] == "id" and sig[-1][1] in ("if", "while", "for", "with") \
+                and not (len(sig) > 1 and sig[-2] == ("punct", "."))  # not `obj.if(...)`
+            paren_stack.append(is_header)
+            toks.append(("punct", c)); i += 1; continue
+        if c == ")":
+            last_paren_was_header = paren_stack.pop() if paren_stack else False
+            toks.append(("punct", c)); i += 1; continue
         if c == "{":
             brace_stack.append("{")
             toks.append(("punct", c)); i += 1; continue
@@ -101,8 +112,10 @@ def lex(src: str) -> list[tuple[str, str]]:
                 or (pt == "id" and pv in _REGEX_PREV_KEYWORDS)
             if pt == "punct" and pv in ("++", "--"):
                 is_regex = False
-            if not is_regex and pt == "punct" and pv in (")", "]", "}"):
-                # `(x) / y` is division but `if (x) /re/.test(y)` is a regex: ambiguous without a parser
+            if pt == "punct" and pv == ")" and last_paren_was_header:
+                is_regex = True  # `if (x) /re/.test(y)`: a statement starts after the header
+            elif not is_regex and pt == "punct" and pv == "}":
+                # block end (regex follows) vs object-literal end (division): ambiguous without a parser
                 toks.append(("divx", c)); i += 1; continue
             if is_regex:
                 j, in_class = i + 1, False
@@ -164,9 +177,10 @@ def strip(src: str) -> str:
     for t, v in toks:
         if t == "divx":
             ambiguous_lines.add(line)
-        if t == "comment" and line in ambiguous_lines and not _keep_comment(v):
+        if t in ("comment", "str", "tmpl", "regex") and line in ambiguous_lines:
+            # If that '/' actually began a regex, this token's boundaries may be wrong.
             raise ValueError(f"line {line}: '/' after a closing bracket may start a regular expression; "
-                             "cannot strip comments on this line safely, file left unchanged")
+                             "cannot strip comments safely, file left unchanged")
         line += v.count("\n")
         if t == "comment":
             if _keep_comment(v):

@@ -238,7 +238,8 @@ class Session:
         from .store import ProjectStore
 
         key = self.project_key(pid, scope)
-        return ProjectStore(self.vault.projects_dir / pid, pid, key, writable="write" in self.scopes_for(pid))
+        return ProjectStore(self.vault.projects_dir / pid, pid, key, writable="write" in self.scopes_for(pid),
+                            can_heal=self.is_owner)
 
     def project_name(self, pid: str) -> str:
         if self.is_owner:
@@ -414,7 +415,8 @@ class Session:
             if rotate:
                 try:
                     for pid in affected:
-                        st = ProjectStore(v.projects_dir / pid, pid, crypto.b64d(reg["projects"][pid]["key"]))
+                        st = ProjectStore(v.projects_dir / pid, pid, crypto.b64d(reg["projects"][pid]["key"]),
+                                          can_heal=True)
                         stack.enter_context(st.lock)
                         st.finish_pending_rekey()
                         new = crypto.new_key()
@@ -428,24 +430,35 @@ class Session:
                     reg["projects"][st.pid]["key"] = crypto.b64e(new)
                     reg["projects"][st.pid]["rotated"] = _now()
                     rotated.append(st.pid)
-            # Phase 2 (commit point): grants + registry reference the new keys.
+            # Phase 2 (commit point): the registry references the new keys.
+            v._save_registry(self.mk, reg)  # type: ignore[arg-type]
+            if not project:  # the revoked agent loses its key material before any data moves
+                for suffix in (".grant.json", ".avtoken"):
+                    (v.agents_dir / f"{name}{suffix}").unlink(missing_ok=True)
+            # Grants are derived from the registry, after it is saved (re-derivable by verify --repair).
             if project:
                 self._write_grant(name, a, reg)
             for other, oa in reg["agents"].items():
                 if set(oa.get("projects", [])) & set(rotated):
                     self._write_grant(other, oa, reg)
-            v._save_registry(self.mk, reg)  # type: ignore[arg-type]
-            # Phase 3: move staged files into place (repeatable via finish_pending_rekey).
+            # Phase 3: move staged files into place (only the owner can finish/roll back later).
             for st, new in staged:
                 st.commit_rekey(new)
             if not project:
-                for suffix in (".grant.json", ".avtoken"):
-                    (v.agents_dir / f"{name}{suffix}").unlink(missing_ok=True)
                 cfg = v.config()
                 cfg["revoked_agents"] = sorted(set(cfg.get("revoked_agents", [])) | {name})
                 v.save_config(cfg)
         self.log("revoke", project, agent=name, rotated=len(rotated))
         return rotated
+
+    def rewrite_grants(self) -> int:
+        """Re-derive every agent grant from the registry (repairs interrupted rotations)."""
+        self.require_owner("repair")
+        with self.vault._registry_lock():
+            reg = self.vault.load_registry(self.mk)  # type: ignore[arg-type]
+            for name, a in reg["agents"].items():
+                self._write_grant(name, a, reg)
+        return len(reg["agents"])
 
     def agents(self) -> dict:
         self.require_owner("agents")
