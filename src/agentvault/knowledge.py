@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import posixpath
 import re
 import secrets
 import time
@@ -27,7 +28,7 @@ KINDS = {
     "change": 0.85, "mapping": 0.8, "note": 0.9,
 }
 MAX_BODY = 4000
-_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]+|\d+")
+_TOKEN = re.compile(r"[^\W_]+")
 _STOP = set("""a an and are as at be by for from has have in into is it its of on or that the
 this to was were will with we you your should must can not do does how what when where which
 why add fix make update use using new code file files function""".split())
@@ -45,6 +46,19 @@ def tokens(text: str) -> list[str]:
 
 def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+
+RESERVED_KEYS = {"auto:": "agentvault:indexer", "protect:": "owner"}
+
+
+def norm_path(p: str) -> str:
+    """Normalise a project-relative path; reject paths escaping the project root."""
+    q = posixpath.normpath(p.replace("\\", "/"))
+    while q.startswith("./"):
+        q = q[2:]
+    if q == ".." or q.startswith(("../", "/")) or re.match(r"^[A-Za-z]:", q):
+        raise ValueError(f"path {p!r} is outside the project")
+    return q
 
 
 def content_hash(kind: str, title: str, body: str) -> str:
@@ -68,6 +82,24 @@ def record(doc: dict, *, kind: str, title: str, body: str, actor: str, root: Pat
     title, f1 = redact(title.strip())
     body, f2 = redact(body.strip())
     evidence_r, f3 = redact(evidence or "")
+    extra: list[str] = []
+
+    def _clean(values):
+        out = []
+        for v in values or []:
+            r, f = redact(str(v))
+            extra.extend(f)
+            out.append(r)
+        return out
+
+    tags, symbols = _clean(tags), _clean(symbols)
+    if key:
+        key, fk = redact(key)
+        extra.extend(fk)
+        for prefix, owner in RESERVED_KEYS.items():
+            if key.startswith(prefix) and actor != owner:
+                raise ValueError(f"keys starting with {prefix!r} are reserved for {owner}")
+    f3 = f3 + extra
     if not title:
         raise ValueError("title must not be empty")
     if len(body) > MAX_BODY:
@@ -75,7 +107,7 @@ def record(doc: dict, *, kind: str, title: str, body: str, actor: str, root: Pat
     if confidence is None:
         confidence = 0.9 if verified else 0.6
     confidence = max(0.0, min(1.0, float(confidence)))
-    paths = sorted({p.replace("\\", "/").lstrip("./") for p in (paths or []) if p})
+    paths = sorted({norm_path(p) for p in (paths or []) if p})
     now = round(time.time(), 3)
     entries = doc.setdefault("entries", {})
     chash = content_hash(kind, title, body)
@@ -160,6 +192,13 @@ def _entry_text(e: dict) -> list[str]:
             + tokens(" ".join(e.get("paths", []))) + tokens(" ".join(e.get("symbols", []))))
 
 
+def _safe_norm(p: str) -> str | None:
+    try:
+        return norm_path(p)
+    except ValueError:
+        return None
+
+
 def search(doc: dict, query: str, paths=None, limit: int = 20, min_confidence: float = 0.3,
            include_stale: bool = True, kinds=None) -> list[tuple[float, dict]]:
     entries = [e for e in doc.get("entries", {}).values() if e["status"] == "active"
@@ -168,7 +207,7 @@ def search(doc: dict, query: str, paths=None, limit: int = 20, min_confidence: f
     if not entries:
         return []
     q = set(tokens(query))
-    paths = [p.replace("\\", "/").lstrip("./") for p in (paths or [])]
+    paths = [q for q in (_safe_norm(p) for p in (paths or [])) if q]
     docs = [(e, _entry_text(e)) for e in entries]
     n = len(docs)
     avgdl = sum(len(t) for _, t in docs) / n or 1.0
@@ -213,7 +252,9 @@ def render_entry(e: dict, full: bool = False) -> str:
         flags.append("STALE: referenced files changed")
     if not e.get("verified"):
         flags.append(f"unverified, conf {e['confidence']:.1f}")
-    head = f"- [{e['kind']}] {e['title']}" + (f" ({'; '.join(flags)})" if flags else "") + f" #{e['id']}"
+    by = e.get("provenance", [{}])[-1].get("actor", "?")
+    flags.append(f"by {by}")
+    head = f"- [{e['kind']}] {e['title']}" + f" ({'; '.join(flags)})" + f" #{e['id']}"
     body = e["body"] if full else (e["body"][:400] + ("…" if len(e["body"]) > 400 else ""))
     lines = [head]
     if body:

@@ -123,7 +123,7 @@ def _bench(cmd: str, cwd: Path, runs: int, timeout: int) -> float:
 def protect(session, pid: str, root: Path, *, out: Path | None = None, in_place: bool = False,
             confirm: bool = False, test_cmd: str | None = None, bench_cmd: str | None = None,
             perf_tolerance: float = 0.15, bench_runs: int = 3, include=None, exclude=None,
-            rename: bool = True, strip_docstrings: bool = True, languages=("python", "javascript"),
+            rename: bool = True, strip_docstrings: bool = False, languages=("python", "javascript"),
             timeout: int = 1800, dry_run: bool = False) -> dict:
     session.require_owner("protect")
     root = Path(root).resolve()
@@ -149,7 +149,7 @@ def protect(session, pid: str, root: Path, *, out: Path | None = None, in_place:
     skipped: dict[str, str] = {}
     staged: dict[str, bytes] = {}
     for rel in files:
-        if is_secret_file(rel):
+        if is_secret_file(rel) or (root / rel).is_symlink():
             continue
         if not _matches(rel, include, exclude) or _is_test(rel):
             continue  # tests are never transformed: they are the functional oracle
@@ -273,7 +273,7 @@ def restore(session, pid: str, *, run_id: str | None = None, target: Path | None
     if not confirm:
         raise ConfirmationRequired(f"restore overwrites protected files under {dest}; re-run with --yes")
     snap = store.load_snapshot(run["id"])
-    report = {"run": run["id"], "target": str(dest), "exact": [], "revealed": [], "missing": [], "written": []}
+    report = {"run": run["id"], "target": str(dest), "exact": [], "revealed": [], "missing": [], "conflicts": []}
     for rel, meta in run["files"].items():
         orig = base64.b64decode(snap[rel])
         if _sha(orig) != meta["orig_sha"]:
@@ -285,12 +285,18 @@ def restore(session, pid: str, *, run_id: str | None = None, target: Path | None
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(orig)
             report["exact"].append(rel)
-        elif _sha(cur) == meta["new_sha"] or force_snapshot or meta["lang"] != "python":
+        elif _sha(cur) == meta["new_sha"] or force_snapshot:
             p.write_bytes(orig)
             report["exact"].append(rel)
+        elif meta["lang"] == "python":
+            try:
+                p.write_text(python_tx.reveal(cur.decode("utf-8"), meta["renames"], rel), encoding="utf-8")
+                report["revealed"].append(rel)
+            except (ValueError, SyntaxError) as exc:
+                report["conflicts"].append(f"{rel}: {exc}")
         else:
-            p.write_text(python_tx.reveal(cur.decode("utf-8"), meta["renames"], rel), encoding="utf-8")
-            report["revealed"].append(rel)
+            report["conflicts"].append(f"{rel}: edited after protection; left unchanged "
+                                       "(use --force-snapshot to discard the edits)")
     for rel in report["exact"]:
         if _sha((dest / rel).read_bytes()) != run["files"][rel]["orig_sha"]:
             raise VerificationFailed(f"restored {rel} does not match the canonical hash")

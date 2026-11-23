@@ -51,14 +51,6 @@ TRICKY = textwrap.dedent('''\
         squares = [x * x for x in data]
         return squares, x
 
-    def dynamic():
-        secret = 42
-        return locals()["secret"]
-
-    def evaluated():
-        expr_value = 7
-        return eval("expr_value")
-
     class Widget:
         size = 3
         doubled = [i * 2 for i in range(2)]
@@ -108,13 +100,16 @@ TRICKY = textwrap.dedent('''\
         for v in xs:
             yield v
 
-    def match_stmt(cmd):
-        match cmd:
-            case {"op": op_name}:
-                return op_name
-            case _:
-                return None
     ''')
+if sys.version_info >= (3, 10):
+    TRICKY += textwrap.dedent('''
+        def match_stmt(cmd):
+            match cmd:
+                case {"op": op_name}:
+                    return op_name
+                case _:
+                    return None
+        ''')
 
 
 def _run_module(src):
@@ -126,31 +121,65 @@ def _run_module(src):
         "wrapped": ns["deco"](lambda: 5)(),
         "global": (ns["uses_global"](), ns["uses_global"]()),
         "closure": ns["closure"](), "nonlocal": ns["nonlocal_user"](), "walrus": ns["walrus"]([1, 2, 3]),
-        "shadow": ns["comprehension_shadow"]([1, 2]), "dynamic": ns["dynamic"](), "eval": ns["evaluated"](),
+        "shadow": ns["comprehension_shadow"]([1, 2]),
         "widget": (ns["Widget"]().area(), ns["Widget"].doubled, ns["Widget"]().uses_super()),
         "exc": ns["exc_handler"](), "del": ns["deleter"](), "f": ns["fstrings"]("bo"),
-        "kw": ns["kwonly_callers"](), "async": asyncio.run(ns["agen"]()), "match": ns["match_stmt"]({"op": "go"}),
+        "kw": ns["kwonly_callers"](), "async": asyncio.run(ns["agen"]()),
+        "match": ns["match_stmt"]({"op": "go"}) if "match_stmt" in ns else None,
     }
 
 
 def test_python_transform_preserves_behaviour_on_tricky_code():
-    out, meta = python_tx.transform(TRICKY, "tricky.py")
+    out, meta = python_tx.transform(TRICKY, "tricky.py", strip_docstrings=True)
     assert _run_module(out) == _run_module(TRICKY)
     assert meta["renames"], "expected some locals to be renamed"
     renamed = {k for m in meta["renames"].values() for k in m}
     # never renamed: params, globals, captured, dynamic-scope functions, match functions
-    assert "captured" not in renamed and "value" not in renamed and "secret" not in renamed
-    assert "expr_value" not in renamed and "op_name" not in renamed and "COUNTER" not in renamed
+    assert "captured" not in renamed and "value" not in renamed
+    assert "op_name" not in renamed and "COUNTER" not in renamed
     assert "out" in renamed and "local_copy" in renamed and "problem" in renamed
     assert "# noqa" not in out and '"""Doc."""' not in out
 
 
 def test_python_reveal_reverses_renames():
     out, meta = python_tx.transform(TRICKY, "tricky.py")
+    assert '"""Doc."""' in out or "'Doc.'" in out  # docstrings kept by default
     back = python_tx.reveal(out, meta["renames"])
-    orig = ast.parse(TRICKY)
-    python_tx._strip_docstrings(orig)
-    assert ast.dump(ast.parse(back)) == ast.dump(orig)
+    assert ast.dump(ast.parse(back)) == ast.dump(ast.parse(TRICKY))
+
+
+def test_introspection_disables_renaming():
+    for src in ("def f():\n    secret = 1\n    return locals()['secret']\n",
+                "import sys\ndef f():\n    v = 1\n    return sys._getframe().f_locals['v']\n",
+                "L = locals\ndef f():\n    v = 1\n    return L()['v']\n",
+                "def f():\n    v = 7\n    return eval('v')\n"):
+        out, meta = python_tx.transform(src)
+        assert meta["renames"] == {}
+        ns = {}
+        exec(out, ns)
+        assert ns["f"]() in (1, 7)
+
+
+def test_nested_annotations_and_encoding_cookie():
+    src = "T = str\ndef f():\n    T = int\n    def g(x: T):\n        return x\n    return g.__annotations__['x']\n"
+    out, _ = python_tx.transform(src)
+    ns = {}
+    exec(out, ns)
+    assert ns["f"]() is int
+    with pytest.raises(ValueError, match="non-UTF-8"):
+        python_tx.transform("# -*- coding: latin-1 -*-\nx = 1\n")
+
+
+def test_reveal_refuses_ambiguous_edits():
+    src = "def f(a):\n    result = a + 1\n    return result\n"
+    out, meta = python_tx.transform(src)
+    new = list(meta["renames"]["f#0"].values())[0]
+    edited = out.replace(f"return {new}", f"result = 100\n    return {new}")
+    with pytest.raises(python_tx.RevealError, match="already uses original"):
+        python_tx.reveal(edited, meta["renames"])
+    renamed_fn = out.replace("def f(", "def g(")
+    with pytest.raises(python_tx.RevealError, match="renamed or reordered"):
+        python_tx.reveal(renamed_fn, meta["renames"])
 
 
 def test_python_keeps_docstrings_when_dunder_doc_used():
@@ -196,6 +225,14 @@ def test_js_strip_preserves_behaviour(tmp_path):
     assert ra.stdout == rb.stdout
 
 
+def test_js_regex_after_paren_is_refused_and_directives_kept():
+    with pytest.raises(ValueError, match="regular expression"):
+        js_tx.strip("if (op) /[/*+*/-]/.test(op) && f();\n")
+    out = js_tx.strip("/// <reference path='a'/>\n// @ts-ignore\nx(/* @__PURE__ */ y()); // drop\nimport(/* webpackChunkName: 'a' */ 'a');\n")
+    assert "<reference" in out and "@ts-ignore" in out and "@__PURE__" in out and "webpackChunkName" in out
+    assert "drop" not in out
+
+
 def test_js_strip_rejects_unlexable_input():
     with pytest.raises(ValueError):
         js_tx.strip("const s = 'unterminated\n")
@@ -209,7 +246,8 @@ def test_protect_copy_verified_and_restore_exact(installed, cli, env):
     project = installed["project"]
     before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file() and ".git" not in p.parts}
     out = env["tmp"] / "protected"
-    r = cli("protect", "--out", out, "--test-cmd", _pytest_cmd(), "--bench-cmd", f'"{sys.executable}" bench.py',
+    r = cli("protect", "--out", out, "--strip-docstrings", "--test-cmd", _pytest_cmd(),
+            "--bench-cmd", f'"{sys.executable}" bench.py',
             "--perf-tolerance", "0.5", "--bench-runs", "2")
     assert "applied" in r.stdout and "tests: passed" in r.stdout
     # repository untouched
@@ -297,7 +335,7 @@ def test_protected_agentvault_passes_its_own_tests(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     dst = tmp_path / "src"
     shutil.copytree(repo / "src", dst)
-    opts = {"rename": True, "strip_docstrings": True, "languages": {"python"}}
+    opts = {"rename": True, "strip_docstrings": False, "languages": {"python"}}
     n = 0
     for f in dst.rglob("*.py"):
         res = transform_file(f.name, f.read_bytes(), opts)

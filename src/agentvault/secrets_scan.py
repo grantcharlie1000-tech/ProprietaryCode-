@@ -1,8 +1,9 @@
 """Protection against accidental secret exposure.
 
 Knowledge written by agents is scanned and likely secrets are redacted *before* it is
-encrypted and stored, so they can never be echoed back into an agent context window or a
-backup. The indexer also skips files that conventionally hold secrets.
+encrypted and stored, which greatly reduces the chance of echoing them back into an agent
+context window or a backup. Pattern-based detection is best-effort, not a guarantee. The
+indexer also skips files that conventionally hold secrets.
 """
 
 from __future__ import annotations
@@ -22,11 +23,13 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
     ("stripe-key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{20,}\b")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     ("agentvault-token", re.compile(r"\bavt_[A-Za-z0-9_\-]{20,}")),
+    ("bearer-token", re.compile(r"(?i)(?<=\bbearer\s)[A-Za-z0-9\-._~+/]{16,}=*")),
+    ("basic-auth", re.compile(r"(?i)(?<=\bbasic\s)[A-Za-z0-9+/]{16,}=*")),
     ("url-credentials", re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")),
 ]
 
 _ASSIGN = re.compile(
-    r"(?i)\b([A-Za-z0-9_]*(?:password|passwd|secret|api[_-]?key|token|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*)"
+    r"(?i)\b([A-Za-z0-9_]*(?:password|passwd|passphrase|pass|pwd|secret|api[_-]?key|token|private[_-]?key|access[_-]?key|credentials?|auth)[A-Za-z0-9_]*)"
     r"(\s*[:=]\s*)([\"']?)([^\s\"',;]{8,})(\3)"
 )
 

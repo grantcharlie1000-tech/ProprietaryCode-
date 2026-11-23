@@ -86,7 +86,7 @@ def cmd_install(args) -> int:
         print(f"AgentVault already installed at {v.home}")
     agents = adapters.detect() if args.agents == "auto" else [a for a in args.agents.split(",") if a and a != "none"]
     session = v.owner_session()
-    cfg = v.config()
+    revoked = v.config().get("revoked_agents", [])
     done = []
     for a in agents:
         if a not in adapters.INSTALLERS:
@@ -97,10 +97,13 @@ def cmd_install(args) -> int:
         except Exception as exc:
             print(f"  ! {a}: {exc}", file=sys.stderr)
             continue
-        if not args.no_authorize:
+        if a in revoked:
+            print(f"  ! {a} was revoked earlier; not re-authorising (run `agentvault authorize {a}` to re-grant)")
+        elif not args.no_authorize and a not in session.agents():
             session.authorize(a, None, ["read", "write"], all_projects=True)
         done.append(a)
         print(f"  ✓ {a}: " + ", ".join(files))
+    cfg = v.config()
     cfg["adapters"] = sorted(set(cfg.get("adapters", [])) | set(done))
     v.save_config(cfg)
     if not agents:
@@ -115,10 +118,19 @@ def cmd_uninstall(args) -> int:
     if args.agent or os.environ.get("AGENTVAULT_AGENT"):
         raise AuthError("uninstall is an owner-only command; unset AGENTVAULT_AGENT")
     v = _vault(args)
-    for a in adapters.ADAPTERS:
-        adapters.INSTALLERS[a][1]()
+    installed = adapters.ADAPTERS
+    if v.installed():
+        try:
+            installed = tuple(v.config().get("adapters", [])) or adapters.ADAPTERS
+        except AgentVaultError:
+            pass
+    for a in installed:
+        if a in adapters.INSTALLERS:
+            adapters.INSTALLERS[a][1]()
     print("Removed agent integrations (skills, hooks, MCP entries).")
     if args.purge:
+        if not v.installed():
+            raise AgentVaultError(f"{v.home} does not look like an AgentVault vault; refusing to delete it")
         if not _confirm(args, f"PERMANENTLY delete the vault at {v.home} (all project knowledge)?"):
             raise ConfirmationRequired("purge requires --yes (consider `agentvault backup create` first)")
         v.keystore.destroy()
@@ -320,7 +332,7 @@ def cmd_protect(args) -> int:
     run = engine.protect(session, pid, root, out=Path(args.out) if args.out else None, in_place=args.in_place,
                          confirm=args.yes, test_cmd=args.test_cmd, bench_cmd=args.bench_cmd,
                          perf_tolerance=args.perf_tolerance, bench_runs=args.bench_runs, include=args.include,
-                         exclude=args.exclude, rename=not args.no_rename, strip_docstrings=not args.keep_docstrings,
+                         exclude=args.exclude, rename=not args.no_rename, strip_docstrings=args.strip_docstrings,
                          languages=args.languages.split(","), dry_run=args.dry_run)
     if args.json or args.dry_run:
         out(args, run)
@@ -342,8 +354,9 @@ def cmd_restore(args) -> int:
     rep = engine.restore(session, pid, run_id=args.run, target=Path(args.to) if args.to else None,
                          confirm=args.yes, force_snapshot=args.force_snapshot)
     out(args, rep, f"restored run {rep['run']} into {rep['target']}: {len(rep['exact'])} files byte-exact, "
-                   f"{len(rep['revealed'])} edited files de-obfuscated (edits kept)")
-    return 0
+                   f"{len(rep['revealed'])} edited files de-obfuscated (edits kept)"
+                   + "".join(f"\n  ! conflict: {c}" for c in rep["conflicts"]))
+    return 8 if rep["conflicts"] else 0
 
 
 def cmd_reveal(args) -> int:
@@ -406,17 +419,19 @@ def cmd_backup(args) -> int:
         return 0
     if args.action == "verify":
         mk = None
-        if v.installed() and not args.recovery_key:
+        rk = _recovery_key(args)
+        if v.installed() and not rk:
             mk = _owner(args).mk
-        info = backup.verify(Path(args.file), args.recovery_key, mk)
+        info = backup.verify(Path(args.file), rk, mk)
         out(args, info, f"backup OK: {info['files']} files, created {info['created']}")
         return 0
     if args.action == "restore":
         mk = None
-        if v.installed() and not args.recovery_key:
+        rk = _recovery_key(args)
+        if v.installed() and not rk:
             mk = _owner(args).mk
         backend = args.keystore if args.keystore != "auto" else choose_default_backend()
-        info = backup.restore(v, Path(args.file), args.recovery_key, mk, backend=backend,
+        info = backup.restore(v, Path(args.file), rk, mk, backend=backend,
                               force=args.force, confirm=args.yes)
         print(f"restored {info['files']} files from backup created {info['created']} (keystore: {backend})")
         if info["moved_aside"]:
@@ -425,9 +440,30 @@ def cmd_backup(args) -> int:
     return 1
 
 
+def _recovery_key(args) -> str | None:
+    """Recovery key from --recovery-key VALUE, --recovery-key - (stdin), $AGENTVAULT_RECOVERY_KEY,
+    or an interactive prompt. Prefer stdin/prompt: argv is visible in shell history and `ps`."""
+    rk = getattr(args, "recovery_key", None)
+    if rk == "-":
+        return sys.stdin.readline().strip()
+    if rk:
+        return rk
+    env = os.environ.get("AGENTVAULT_RECOVERY_KEY")
+    if env:
+        return env
+    if getattr(args, "cmd", "") == "recover" and sys.stdin.isatty():
+        import getpass
+
+        return getpass.getpass("Recovery key: ")
+    return None
+
+
 def cmd_recover(args) -> int:
     v = _vault(args)
-    mk = v.keystore.unlock_with_recovery(args.recovery_key)
+    rk = _recovery_key(args)
+    if not rk:
+        raise AuthError("provide the recovery key (prompt, `--recovery-key -` via stdin, or AGENTVAULT_RECOVERY_KEY)")
+    mk = v.keystore.unlock_with_recovery(rk)
     backend = args.keystore if args.keystore != "auto" else choose_default_backend()
     v.keystore.set_backend(mk, backend)
     v.audit.record("owner", "recover", backend=backend)
@@ -495,6 +531,9 @@ def cmd_audit(args) -> int:
 def cmd_mcp(args) -> int:
     from .mcp_server import serve
 
+    if not (args.agent or os.environ.get("AGENTVAULT_AGENT")):
+        raise AuthError("the MCP server must run as an authorised agent: `agentvault mcp --agent NAME` "
+                        "(it never runs with owner rights)")
     serve(args.agent, Path(args.home) if args.home else None)
     return 0
 
@@ -619,7 +658,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--include", nargs="*")
     sp.add_argument("--exclude", nargs="*")
     sp.add_argument("--no-rename", action="store_true", help="do not rename identifiers")
-    sp.add_argument("--keep-docstrings", action="store_true")
+    sp.add_argument("--strip-docstrings", action="store_true",
+                    help="also remove docstrings (off by default: frameworks such as click/typer/FastAPI read them)")
     sp.add_argument("--languages", default="python,javascript")
     sp.add_argument("--dry-run", action="store_true")
     sp = add("restore", cmd_restore, "restore canonical source from a protection run")
@@ -641,7 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--yes", action="store_true")
     sp = add("recover", cmd_recover, "regain owner access with the recovery key")
-    sp.add_argument("--recovery-key", required=True)
+    sp.add_argument("--recovery-key", help="the key, or '-' to read it from stdin (default: prompt)")
     sp.add_argument("--keystore", default="auto", choices=("auto",) + BACKENDS)
     sp = add("keystore", cmd_keystore, "change how the owner master key is protected")
     sp.add_argument("--backend", required=True, choices=BACKENDS)

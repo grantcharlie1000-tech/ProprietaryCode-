@@ -31,6 +31,8 @@ BACKENDS = ("keyring", "passphrase", "file")
 
 
 def keyring_available() -> bool:
+    """True only if an OS keyring is importable *and* a probe round-trip succeeds
+    (headless Linux often has a Secret Service backend that fails at use time)."""
     if os.environ.get("AGENTVAULT_DISABLE_KEYRING"):
         return False
     try:
@@ -39,11 +41,13 @@ def keyring_available() -> bool:
     except Exception:
         return False
     try:
-        kr = keyring.get_keyring()
-        if isinstance(kr, fail.Keyring):
+        if isinstance(keyring.get_keyring(), fail.Keyring):
             return False
-        name = type(kr).__name__.lower()
-        return "chainer" in name or kr.priority > 0  # type: ignore[attr-defined]
+        probe = "probe-" + os.urandom(4).hex()
+        keyring.set_password(KEYRING_SERVICE, probe, "ok")
+        ok = keyring.get_password(KEYRING_SERVICE, probe) == "ok"
+        keyring.delete_password(KEYRING_SERVICE, probe)
+        return ok
     except Exception:
         return False
 
@@ -112,8 +116,6 @@ class Keystore:
                      scrypt_params: dict | None) -> None:
         meta["backend"] = backend
         meta["slots"].pop("passphrase", None)
-        if backend != "file" and self.file_key_path.exists():
-            self.file_key_path.unlink()
         if backend == "keyring":
             import keyring  # type: ignore
 
@@ -130,6 +132,9 @@ class Keystore:
             }
         elif backend == "file":
             secure_write_bytes(self.file_key_path, crypto.b64e(mk).encode())
+        # Only after the new backend holds the key is the old key file removed.
+        if backend != "file" and self.file_key_path.exists():
+            self.file_key_path.unlink()
 
     @staticmethod
     def _scrypt_params() -> dict:

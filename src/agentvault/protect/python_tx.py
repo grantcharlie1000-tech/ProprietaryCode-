@@ -25,6 +25,9 @@ import re
 import symtable
 
 DYNAMIC_CALLS = {"locals", "vars", "eval", "exec", "dir", "globals"}
+# If a module touches frames/locals anywhere (possibly via aliases), renaming is disabled for it.
+INTROSPECTION = {"locals", "vars", "eval", "exec", "_getframe", "currentframe", "f_locals", "getouterframes",
+                 "getinnerframes", "settrace", "f_back", "f_globals"}
 
 
 class _Scopes:
@@ -55,6 +58,10 @@ def _func_children(node):
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 stack.extend(n.decorator_list)
                 stack.extend(d for d in n.args.defaults + n.args.kw_defaults if d is not None)
+                a = n.args
+                for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
+                    if arg.annotation is not None:
+                        stack.append(arg.annotation)  # annotations evaluate in the enclosing scope
                 if n.returns:
                     stack.extend([n.returns])
             elif isinstance(n, ast.Lambda):
@@ -158,7 +165,10 @@ def _header(src: str) -> str:
     return "\n".join(keep) + ("\n" if keep else "")
 
 
-def transform(src: str, filename: str = "<src>", rename: bool = True, strip_docstrings: bool = True) -> tuple[str, dict]:
+def transform(src: str, filename: str = "<src>", rename: bool = True, strip_docstrings: bool = False) -> tuple[str, dict]:
+    m = re.search(r"coding[:=][ \t]*([-\w.]+)", "\n".join(src.splitlines()[:2]))
+    if m and m.group(1).lower().replace("_", "-") not in ("utf-8", "utf8"):
+        raise ValueError(f"{filename}: non-UTF-8 source encoding declaration ({m.group(1)}); not transformed")
     tree = ast.parse(src, filename)
     original = ast.parse(src, filename)
     existing = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
@@ -167,6 +177,12 @@ def transform(src: str, filename: str = "<src>", rename: bool = True, strip_docs
                 for a in n.posonlyargs + n.args + n.kwonlyargs}
     mapping: dict[str, dict[str, str]] = {}
     counter = 0
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
+           {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    if used & INTROSPECTION or any(isinstance(n, (ast.Import, ast.ImportFrom)) and any(
+            (a.name.split(".")[0] in ("inspect", "pdb", "traceback")) or (getattr(n, "module", None) or "").startswith("inspect")
+            for a in n.names) for n in ast.walk(tree)):
+        rename = False  # frame/locals introspection: renaming could change observable behaviour
     if rename:
         scopes = _Scopes(src, filename)
         for key, fn in _qualnames(tree):
@@ -213,11 +229,31 @@ def _global_refs(src: str, filename: str) -> set[str]:
     return names
 
 
+class RevealError(ValueError):
+    pass
+
+
 def reveal(src: str, renames: dict, filename: str = "<src>", keep_header: bool = True) -> str:
-    """Reverse identifier renames on (possibly edited) transformed code."""
+    """Reverse identifier renames on (possibly edited) transformed code. Refuses (raises
+    RevealError) rather than guessing when edits make the mapping ambiguous."""
     tree = ast.parse(src, filename)
+    seen_keys = set()
     for key, fn in _qualnames(tree):
         m = renames.get(key)
-        if m:
-            _apply_renames(fn, {v: k for k, v in m.items()})
+        if not m:
+            continue
+        seen_keys.add(key)
+        present = {n.id for n in _func_children(fn) if isinstance(n, ast.Name)} | \
+                  {n.name for n in _func_children(fn) if isinstance(n, ast.ExceptHandler) and n.name} | \
+                  {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+        clash = sorted(orig for orig in m if orig in present)
+        if clash:
+            raise RevealError(f"{filename}:{key}: edited code already uses original name(s) {clash}; "
+                              "refusing to merge variables")
+        _apply_renames(fn, {v: k for k, v in m.items()})
+    leftover = {v for k, mm in renames.items() for v in mm.values()} & \
+               {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    if leftover:
+        raise RevealError(f"{filename}: functions were renamed or reordered since protection; "
+                          f"mapping no longer applies ({len(leftover)} obfuscated names remain)")
     return (_header(src) if keep_header else "") + ast.unparse(tree) + "\n"

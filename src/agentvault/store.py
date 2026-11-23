@@ -14,7 +14,7 @@ from pathlib import Path
 from . import crypto
 from .errors import AuthError, VaultCorruptError
 from .locking import FileLock
-from .paths import secure_mkdir, secure_write_bytes
+from .paths import keep_previous, replace_file, secure_mkdir, secure_write_bytes
 
 DOCS = ("knowledge", "index", "protect")
 
@@ -59,6 +59,8 @@ class ProjectStore:
         try:
             return crypto.open_json(self.key, f.read_bytes(), self._ctx(name))
         except VaultCorruptError as exc:
+            if self._pending() and self.finish_pending_rekey():
+                return crypto.open_json(self.key, f.read_bytes(), self._ctx(name))
             raise VaultCorruptError(
                 f"{f.name} of project {self.pid} failed integrity check ({exc}). The file was NOT "
                 f"modified. Run `agentvault verify --repair` to fall back to the previous "
@@ -69,8 +71,7 @@ class ProjectStore:
         if not self.writable:
             raise AuthError("this session has read-only access to the project")
         f = self._file(name)
-        if f.exists():
-            os.replace(f, f.with_suffix(".avf.prev"))
+        keep_previous(f)
         secure_write_bytes(f, crypto.seal_json(self.key, doc, self._ctx(name)))
 
     def update(self, name: str, fn):
@@ -109,6 +110,8 @@ class ProjectStore:
 
     def verify(self) -> list[str]:
         problems = []
+        if self._pending():
+            problems.append("interrupted key rotation pending (run `agentvault verify --repair`)")
         if not self.exists():
             problems.append("knowledge.avf missing")
         for p, ctx in self._all_encrypted():
@@ -119,8 +122,9 @@ class ProjectStore:
         return problems
 
     def repair(self) -> list[str]:
-        """Replace corrupt current files with their previous generation if that is intact."""
-        fixed = []
+        """Finish an interrupted key rotation, then replace corrupt current files with their
+        previous generation if that is intact."""
+        fixed = ["key-rotation"] if self.finish_pending_rekey() else []
         for name in DOCS:
             cur, prev = self._file(name), self.path / f"{name}.avf.prev"
             try:
@@ -137,10 +141,76 @@ class ProjectStore:
                 fixed.append(name)
         return fixed
 
-    def rekey(self, new_key: bytes) -> None:
-        with self.lock:
-            items = [(p, ctx, crypto.open_sealed(self.key, p.read_bytes(), ctx))
-                     for p, ctx in self._all_encrypted()]
-            for p, ctx, plain in items:
-                secure_write_bytes(p, crypto.seal(new_key, plain, ctx))
-            self.key = new_key
+    # ---- crash-safe key rotation: prepare (*.rekey) -> commit point (registry) -> rename
+    def prepare_rekey(self, new_key: bytes) -> list[str]:
+        """Write every encrypted file re-encrypted under ``new_key`` as ``*.rekey``.
+        Nothing existing is modified. Returns notes (e.g. unreadable previous generations
+        that will be dropped). Raises before writing anything if a current file is unreadable.
+        Caller must hold ``self.lock``."""
+        notes: list[str] = []
+        staged: list[tuple[Path, bytes]] = []
+        for p, ctx in self._all_encrypted():
+            try:
+                plain = crypto.open_sealed(self.key, p.read_bytes(), ctx)
+            except VaultCorruptError:
+                if p.name.endswith(".prev"):
+                    notes.append(f"dropping unreadable previous generation {p.name}")
+                    staged.append((p, b""))
+                    continue
+                raise
+            staged.append((p, crypto.seal(new_key, plain, ctx)))
+        try:
+            for p, blob in staged:
+                if blob:
+                    secure_write_bytes(p.with_name(p.name + ".rekey"), blob)
+                else:
+                    secure_write_bytes(p.with_name(p.name + ".rekey"), b"DROP")
+        except BaseException:
+            self.abort_rekey()
+            raise
+        return notes
+
+    def _pending(self) -> list[Path]:
+        return sorted(list(self.path.glob("*.rekey")) + list((self.path / "snapshots").glob("*.rekey")))
+
+    def abort_rekey(self) -> None:
+        for p in self._pending():
+            p.unlink(missing_ok=True)
+
+    def commit_rekey(self, new_key: bytes) -> None:
+        """Move staged files into place. Safe to repeat after a crash."""
+        for staged in self._pending():
+            target = staged.with_name(staged.name[: -len(".rekey")])
+            if staged.read_bytes() == b"DROP":
+                target.unlink(missing_ok=True)
+                staged.unlink()
+            else:
+                replace_file(staged, target)
+        self.key = new_key
+
+    def finish_pending_rekey(self) -> bool:
+        """Recover from an interrupted rotation using the *current* registry key: staged files
+        that decrypt under it are committed, others (rotation never committed) are discarded."""
+        pending = self._pending()
+        if not pending:
+            return False
+        committed = False
+        for staged in pending:
+            name = staged.name[: -len(".rekey")]
+            data = staged.read_bytes()
+            if data == b"DROP":
+                continue
+            base = name[: -len(".prev")] if name.endswith(".prev") else name
+            doc = base[: -len(".avf")]
+            ctx = self._ctx(f"snapshot:{doc}") if staged.parent.name == "snapshots" else self._ctx(doc)
+            try:
+                crypto.open_sealed(self.key, data, ctx)
+                committed = True
+            except VaultCorruptError:
+                pass
+            break
+        if committed:
+            self.commit_rekey(self.key)
+        else:
+            self.abort_rekey()
+        return True

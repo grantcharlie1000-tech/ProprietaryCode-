@@ -37,7 +37,8 @@ from .errors import (AuthError, ConfirmationRequired, NotInstalledError, Project
                      VaultCorruptError)
 from .keystore import Keystore
 from .locking import FileLock
-from .paths import default_home, find_git_root, is_within, os_name, secure_mkdir, secure_write_bytes
+from .paths import (default_home, find_git_root, is_within, keep_previous, os_name, secure_mkdir,
+                    secure_write_bytes)
 
 SCOPES = ("read", "write")
 AGENT_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-_.")
@@ -89,7 +90,7 @@ class Vault:
             raise AuthError(f"a vault already exists at {self.home}")
         cwd_root = find_git_root(Path.cwd())
         for d in (self.home, self.projects_dir, self.agents_dir, self.paths_dir, self.locks_dir,
-                  self.home / "backups"):
+                  self.home / "backups", self.home / "keys"):
             secure_mkdir(d)
         install_id = secrets.token_hex(16)
         mk, rk = self.keystore.create(backend, install_id, passphrase, scrypt_params)
@@ -121,8 +122,7 @@ class Vault:
         return crypto.open_json(mk, self.registry_path.read_bytes(), "registry")
 
     def _save_registry(self, mk: bytes, reg: dict) -> None:
-        if self.registry_path.exists():
-            os.replace(self.registry_path, self.registry_path.with_suffix(".avf.prev"))
+        keep_previous(self.registry_path)
         secure_write_bytes(self.registry_path, crypto.seal_json(mk, reg, "registry"))
 
     # ------------------------------------------------------------------ sessions
@@ -325,6 +325,9 @@ class Session:
                     self._write_grant(agent, a, reg)
             v._save_registry(self.mk, reg)  # type: ignore[arg-type]
         shutil.rmtree(v.projects_dir / pid, ignore_errors=True)
+        marker = Path(proj.get("root", "")) / ".git" / MARKER_NAME
+        if proj.get("root") and marker.is_file():
+            marker.unlink()
         for link in v.paths_dir.iterdir():
             if link.read_text().strip() == pid:
                 link.unlink()
@@ -359,6 +362,10 @@ class Session:
             v._save_registry(self.mk, reg)  # type: ignore[arg-type]
         token = "avt_" + crypto.b64e(secret)
         secure_write_bytes(v.agents_dir / f"{name}.avtoken", token.encode())
+        cfg = v.config()
+        if name in cfg.get("revoked_agents", []):
+            cfg["revoked_agents"].remove(name)
+            v.save_config(cfg)
         self.log("authorize", agent=name, scopes=a["scopes"], projects=len(pids), all_projects=all_projects)
         return token
 
@@ -386,7 +393,11 @@ class Session:
             raise ConfirmationRequired("--rotate re-encrypts project data; pass --yes to confirm")
         v = self.vault
         rotated: list[str] = []
-        with v._registry_lock():
+        from contextlib import ExitStack
+
+        from .store import ProjectStore
+
+        with v._registry_lock(), ExitStack() as stack:
             reg = v.load_registry(self.mk)  # type: ignore[arg-type]
             a = reg["agents"].get(name)
             if not a:
@@ -395,34 +406,46 @@ class Session:
                 affected = [project] if project in a.get("projects", []) else []
                 a["projects"] = [p for p in a.get("projects", []) if p != project]
                 a["all_projects"] = False
-                self._write_grant(name, a, reg)
             else:
                 affected = list(a.get("projects", []))
                 del reg["agents"][name]
-                for suffix in (".grant.json", ".avtoken"):
-                    try:
-                        (v.agents_dir / f"{name}{suffix}").unlink()
-                    except FileNotFoundError:
-                        pass
+            # Phase 1: stage re-encrypted copies; nothing existing is touched yet.
+            staged: list[tuple[ProjectStore, bytes]] = []
             if rotate:
-                for pid in affected:
-                    self._rotate_project_key(reg, pid)
-                    rotated.append(pid)
-                for other, oa in reg["agents"].items():
-                    if set(oa.get("projects", [])) & set(rotated):
-                        self._write_grant(other, oa, reg)
+                try:
+                    for pid in affected:
+                        st = ProjectStore(v.projects_dir / pid, pid, crypto.b64d(reg["projects"][pid]["key"]))
+                        stack.enter_context(st.lock)
+                        st.finish_pending_rekey()
+                        new = crypto.new_key()
+                        st.prepare_rekey(new)
+                        staged.append((st, new))
+                except BaseException:
+                    for st, _ in staged:
+                        st.abort_rekey()
+                    raise
+                for st, new in staged:
+                    reg["projects"][st.pid]["key"] = crypto.b64e(new)
+                    reg["projects"][st.pid]["rotated"] = _now()
+                    rotated.append(st.pid)
+            # Phase 2 (commit point): grants + registry reference the new keys.
+            if project:
+                self._write_grant(name, a, reg)
+            for other, oa in reg["agents"].items():
+                if set(oa.get("projects", [])) & set(rotated):
+                    self._write_grant(other, oa, reg)
             v._save_registry(self.mk, reg)  # type: ignore[arg-type]
+            # Phase 3: move staged files into place (repeatable via finish_pending_rekey).
+            for st, new in staged:
+                st.commit_rekey(new)
+            if not project:
+                for suffix in (".grant.json", ".avtoken"):
+                    (v.agents_dir / f"{name}{suffix}").unlink(missing_ok=True)
+                cfg = v.config()
+                cfg["revoked_agents"] = sorted(set(cfg.get("revoked_agents", [])) | {name})
+                v.save_config(cfg)
         self.log("revoke", project, agent=name, rotated=len(rotated))
         return rotated
-
-    def _rotate_project_key(self, reg: dict, pid: str) -> None:
-        from .store import ProjectStore
-
-        old = crypto.b64d(reg["projects"][pid]["key"])
-        new = crypto.new_key()
-        ProjectStore(self.vault.projects_dir / pid, pid, old).rekey(new)
-        reg["projects"][pid]["key"] = crypto.b64e(new)
-        reg["projects"][pid]["rotated"] = _now()
 
     def agents(self) -> dict:
         self.require_owner("agents")

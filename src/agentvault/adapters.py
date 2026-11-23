@@ -31,14 +31,28 @@ def skill_source() -> Path:
 
 
 def cli_command() -> list[str]:
-    exe = shutil.which("agentvault")
-    if exe and not os.environ.get("AGENTVAULT_FORCE_MODULE_CMD"):
-        return [exe]
+    """Absolute command agents should run: the entry point installed next to this Python
+    (so hooks keep working regardless of PATH), else one on PATH, else ``python -m``."""
+    if not os.environ.get("AGENTVAULT_FORCE_MODULE_CMD"):
+        bindir = Path(sys.executable).parent
+        for name in ("agentvault.exe", "agentvault"):
+            if (bindir / name).exists():
+                return [str(bindir / name)]
+        exe = shutil.which("agentvault")
+        if exe:
+            return [exe]
     return [sys.executable, "-m", "agentvault"]
 
 
 def _shell_join(parts: list[str]) -> str:
     return " ".join(f'"{p}"' if (" " in p or "\\" in p) else p for p in parts)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.agentvault.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _backup_once(p: Path) -> None:
@@ -82,15 +96,14 @@ def _upsert_marked(path: Path, block: str, comment: str) -> None:
         wrapped = f"# {BEGIN}\n{block.rstrip()}\n# {END}\n"
     else:
         wrapped = f"<!-- {BEGIN} -->\n{block.rstrip()}\n<!-- {END} -->\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text((text.rstrip() + "\n\n" if text.strip() else "") + wrapped, encoding="utf-8")
+    _write_atomic(path, (text.rstrip() + "\n\n" if text.strip() else "") + wrapped)
 
 
 def _strip_marked_file(path: Path, comment: str) -> None:
     if path.exists():
         new = _remove_marked(path.read_text(encoding="utf-8"), comment)
         if new.strip():
-            path.write_text(new, encoding="utf-8")
+            _write_atomic(path, new)
         else:
             path.unlink()
 
@@ -133,7 +146,7 @@ def install_claude() -> list[str]:
         hooks[event] = lst
     data.setdefault("env", {})["AGENTVAULT_AGENT"] = "claude-code"
     settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _write_atomic(settings, json.dumps(data, indent=2) + "\n")
     return [str(skill), str(settings)]
 
 
@@ -161,7 +174,7 @@ def uninstall_claude() -> None:
             del data["env"]["AGENTVAULT_AGENT"]
             if not data["env"]:
                 del data["env"]
-        settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        _write_atomic(settings, json.dumps(data, indent=2) + "\n")
 
 
 # ----------------------------------------------------------------------------- codex
@@ -203,7 +216,7 @@ def install_cursor() -> list[str]:
     cmd = cli_command()
     data.setdefault("mcpServers", {})["agentvault"] = {"command": cmd[0], "args": cmd[1:] + ["mcp", "--agent", "cursor"]}
     mcp.parent.mkdir(parents=True, exist_ok=True)
-    mcp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _write_atomic(mcp, json.dumps(data, indent=2) + "\n")
     return [str(skill), str(mcp)]
 
 
@@ -217,7 +230,7 @@ def uninstall_cursor() -> None:
         except ValueError:
             return
         data.get("mcpServers", {}).pop("agentvault", None)
-        mcp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        _write_atomic(mcp, json.dumps(data, indent=2) + "\n")
 
 
 def cursor_project_rule(root: Path) -> Path | None:

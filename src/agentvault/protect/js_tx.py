@@ -101,6 +101,9 @@ def lex(src: str) -> list[tuple[str, str]]:
                 or (pt == "id" and pv in _REGEX_PREV_KEYWORDS)
             if pt == "punct" and pv in ("++", "--"):
                 is_regex = False
+            if not is_regex and pt == "punct" and pv in (")", "]", "}"):
+                # `(x) / y` is division but `if (x) /re/.test(y)` is a regex: ambiguous without a parser
+                toks.append(("divx", c)); i += 1; continue
             if is_regex:
                 j, in_class = i + 1, False
                 while j < n:
@@ -136,9 +139,14 @@ def lex(src: str) -> list[tuple[str, str]]:
     return toks
 
 
+_DIRECTIVES = ("@license", "@preserve", "@ts-", "@jsx", "eslint", "webpack", "__PURE__", "__NO_SIDE_EFFECTS__",
+               "@vite-ignore", "istanbul", "c8 ignore", "@flow", "prettier-ignore", "sourceMappingURL",
+               "@__INLINE__", "global ", "jshint", "@vue/")
+
+
 def _keep_comment(text: str) -> bool:
-    return text.startswith("/*!") or "@license" in text or "@preserve" in text or \
-        text.startswith("//# sourceMappingURL") or text.startswith("//@ sourceMappingURL")
+    """Licence headers and comments that tools give meaning to are preserved."""
+    return text.startswith(("/*!", "///")) or any(d in text for d in _DIRECTIVES)
 
 
 def _sig(toks):
@@ -152,7 +160,14 @@ def strip(src: str) -> str:
         shebang, src = (src, "") if k < 0 else (src[: k + 1], src[k + 1 :])
     toks = lex(src)
     out: list[str] = []
+    line, ambiguous_lines = 1, set()
     for t, v in toks:
+        if t == "divx":
+            ambiguous_lines.add(line)
+        if t == "comment" and line in ambiguous_lines and not _keep_comment(v):
+            raise ValueError(f"line {line}: '/' after a closing bracket may start a regular expression; "
+                             "cannot strip comments on this line safely, file left unchanged")
+        line += v.count("\n")
         if t == "comment":
             if _keep_comment(v):
                 out.append(v)

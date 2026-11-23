@@ -69,13 +69,29 @@ def secure_mkdir(path: Path) -> None:
             pass
 
 
+def replace_file(src: Path, dst: Path, attempts: int = 40) -> None:
+    """``os.replace`` with retries: on Windows a concurrent reader holding the target open
+    makes the rename fail transiently with PermissionError."""
+    import time
+
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == attempts - 1 or os_name() != "windows":
+                raise
+            time.sleep(0.025 * (i + 1))
+
+
 def secure_write_bytes(path: Path, data: bytes) -> None:
     """Atomically write ``data`` with owner-only permissions (0600 on POSIX).
 
     On Windows the file inherits the per-user ACL of %LOCALAPPDATA%, which is only
     readable by the user, SYSTEM and administrators.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.exists():
+        secure_mkdir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
     fd = os.open(str(tmp), flags, 0o600)
@@ -84,7 +100,7 @@ def secure_write_bytes(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     except BaseException:
         try:
             tmp.unlink()
@@ -96,3 +112,18 @@ def secure_write_bytes(path: Path, data: bytes) -> None:
             os.chmod(path, 0o600)
         except OSError:
             pass
+
+
+def keep_previous(path: Path) -> None:
+    """Snapshot ``path`` to ``<path>.prev`` atomically while leaving ``path`` in place, so
+    concurrent readers never observe a missing file during a write."""
+    if not path.exists():
+        return
+    prev = path.with_name(path.name + ".prev")
+    tmp = path.with_name(f".{path.name}.prev.{os.getpid()}.tmp")
+    import shutil
+
+    shutil.copyfile(path, tmp)
+    if os_name() != "windows":
+        os.chmod(tmp, 0o600)
+    replace_file(tmp, prev)

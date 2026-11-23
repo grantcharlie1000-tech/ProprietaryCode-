@@ -45,6 +45,11 @@ def _members(home: Path):
 
 
 def create(vault, mk: bytes, out: Path | None = None) -> Path:
+    with vault._registry_lock():  # registry changes (authorize/revoke/init) can't tear the backup
+        return _create(vault, mk, out)
+
+
+def _create(vault, mk: bytes, out: Path | None) -> Path:
     home = vault.home
     meta = vault.keystore.load_meta()
     files = sorted(_members(home))

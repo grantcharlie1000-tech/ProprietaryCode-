@@ -163,3 +163,115 @@ def test_agent_session_never_sees_master_key(installed):
     assert s.mk is None and not s.is_owner
     with pytest.raises(AuthError):
         s.require_owner("protect")
+
+
+def test_install_does_not_regrant_revoked_agents(installed, cli):
+    cli("revoke", "cursor")
+    r = cli("install")
+    assert "revoked earlier" in r.stdout
+    assert "cursor" not in cli.json("agents")
+    assert cli("--agent", "cursor", "status", check=False).returncode == 3
+    cli("authorize", "cursor", "--all-projects")
+    assert cli("--agent", "cursor", "status").returncode == 0
+
+
+def test_mcp_never_runs_as_owner(installed, cli):
+    r = cli("mcp", check=False, input="")
+    assert r.returncode == 3 and "authorised agent" in r.stderr
+
+
+def test_agents_cannot_run_owner_commands_via_env(installed, cli):
+    for args in (("init",), ("backup", "create"), ("verify",), ("keystore", "--backend", "file")):
+        r = cli(*args, check=False, extra_env={"AGENTVAULT_AGENT": "claude-code"})
+        assert r.returncode == 3 and "owner-only" in r.stderr, args
+
+
+def test_purge_refuses_non_vault_directory(env, cli):
+    victim = env["tmp"] / "precious"
+    victim.mkdir()
+    (victim / "data.txt").write_text("keep me")
+    r = cli("--home", victim, "uninstall", "--purge", "--yes", check=False)
+    assert r.returncode == 1 and (victim / "data.txt").exists()
+
+
+def test_reserved_keys_and_redaction_of_metadata(installed, cli):
+    r = cli("--agent", "codex", "record", "--kind", "architecture", "--title", "fake", "--body", "x",
+            "--key", "auto:overview", check=False)
+    assert r.returncode == 1 and "reserved" in r.stderr
+    tok = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+    cli("record", "--kind", "note", "--title", "tagged", "--body", "b", "--tags", tok, "--key", f"k-{tok}",
+        "--body", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456")
+    out = cli("--json", "search", "tagged").stdout
+    assert tok not in out and "abcdefghijklmnopqrstuvwxyz123456" not in out
+
+
+def test_paths_are_normalised_not_mangled(installed, cli):
+    (installed["project"] / ".github").mkdir()
+    (installed["project"] / ".github" / "ci.yml").write_text("on: push\n")
+    cli("record", "--kind", "build", "--title", "CI config", "--body", "b", "--paths", "./.github/ci.yml")
+    e = cli.json("search", "CI config")[0]
+    assert e["paths"] == [".github/ci.yml"] and e["file_hashes"][".github/ci.yml"]
+    r = cli("record", "--kind", "note", "--title", "escape", "--body", "b", "--paths", "../other/a.py", check=False)
+    assert r.returncode == 1 and "outside the project" in r.stderr
+
+
+def test_rotation_failure_leaves_every_project_readable(installed, cli, env):
+    """A failure mid-rotation must not destroy data (regression for a reviewer finding)."""
+    from conftest import make_project
+
+    other = make_project(env["tmp"] / "p2")
+    cli("init", cwd=other)
+    cli("record", "--kind", "note", "--title", "alpha fact", "--body", "a")
+    cli("record", "--kind", "note", "--title", "beta fact", "--body", "b", cwd=other)
+    v = Vault(installed["home"])
+    pid2 = v.resolve_project(other)
+    snap = installed["home"] / "projects" / pid2 / "snapshots" / "bogus.avf"
+    snap.write_bytes(b"AVF1\x01\x01" + b"\x00" * 60)  # unreadable *current* file -> prepare fails
+    r = cli("revoke", "codex", "--rotate", "--yes", check=False)
+    assert r.returncode == 4
+    snap.unlink()
+    assert "alpha fact" in cli("search", "alpha").stdout
+    assert "beta fact" in cli("search", "beta", cwd=other).stdout
+    assert "alpha fact" in cli("--agent", "codex", "search", "alpha").stdout  # nothing was revoked
+    assert not list(installed["home"].rglob("*.rekey"))
+
+
+def test_interrupted_rotation_self_heals(installed, cli):
+    """Simulate a crash after the commit point but before staged files were moved into place."""
+    v = Vault(installed["home"])
+    s = v.owner_session()
+    pid = v.resolve_project(installed["project"])
+    cli("record", "--kind", "note", "--title", "survives crash", "--body", "x")
+    from agentvault import crypto
+    from agentvault.store import ProjectStore
+
+    with v._registry_lock():
+        reg = v.load_registry(s.mk)
+        st = ProjectStore(v.projects_dir / pid, pid, crypto.b64d(reg["projects"][pid]["key"]))
+        new = crypto.new_key()
+        st.prepare_rekey(new)
+        reg["projects"][pid]["key"] = crypto.b64e(new)
+        for name, a in reg["agents"].items():
+            s._write_grant(name, a, reg)
+        v._save_registry(s.mk, reg)
+        # crash here: commit_rekey never ran
+    assert list(installed["home"].rglob("*.rekey"))
+    assert "survives crash" in cli("--agent", "codex", "search", "survives").stdout
+    assert cli("verify", "--repair").returncode == 0
+    assert not list(installed["home"].rglob("*.rekey"))
+
+
+def test_lock_is_never_stolen_from_live_holder(tmp_path):
+    from agentvault.locking import FileLock
+    from agentvault.errors import LockTimeout
+
+    a = FileLock(tmp_path / "x.lock", timeout=0.3)
+    a.acquire()
+    b = FileLock(tmp_path / "x.lock", timeout=0.3)
+    with pytest.raises(LockTimeout):
+        b.acquire()
+    a.release()
+    b.acquire()
+    a.release()  # releasing again must not remove b's lock
+    assert (tmp_path / "x.lock").exists()
+    b.release()
