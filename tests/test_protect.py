@@ -217,8 +217,8 @@ def test_js_strip_preserves_behaviour(tmp_path):
     out = js_tx.strip(JS)
     assert "line comment" not in out and "License: MIT" in out and "inner comment" not in out
     a, b = tmp_path / "a.js", tmp_path / "b.js"
-    a.write_text(JS)
-    b.write_text(out)
+    a.write_text(JS, encoding="utf-8")
+    b.write_text(out, encoding="utf-8")
     ra = subprocess.run(["node", str(a)], capture_output=True, text=True)
     rb = subprocess.run(["node", str(b)], capture_output=True, text=True)
     assert ra.returncode == 0, ra.stderr

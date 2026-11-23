@@ -312,7 +312,7 @@ def detect_commands(root: Path) -> dict:
     pj = root / "package.json"
     if pj.exists():
         try:
-            data = json.loads(pj.read_text())
+            data = json.loads(pj.read_text(encoding="utf-8", errors="replace"))
             pm = "pnpm" if (root / "pnpm-lock.yaml").exists() else "yarn" if (root / "yarn.lock").exists() else "npm"
             for k in ("build", "test", "lint", "dev", "start", "typecheck"):
                 if k in data.get("scripts", {}):
@@ -321,7 +321,7 @@ def detect_commands(root: Path) -> dict:
         except ValueError:
             pass
     if (root / "pyproject.toml").exists() or (root / "setup.py").exists() or (root / "pytest.ini").exists():
-        text = (root / "pyproject.toml").read_text(errors="replace") if (root / "pyproject.toml").exists() else ""
+        text = (root / "pyproject.toml").read_text(encoding="utf-8", errors="replace") if (root / "pyproject.toml").exists() else ""
         if "pytest" in text or (root / "tests").is_dir() or (root / "pytest.ini").exists():
             cmds.setdefault("test", {"cmd": "python -m pytest", "source": "pyproject.toml/tests"})
         if "[build-system]" in text:
@@ -336,7 +336,7 @@ def detect_commands(root: Path) -> dict:
         cmds.setdefault("test", {"cmd": "go test ./...", "source": "go.mod"})
     mk = root / "Makefile"
     if mk.exists():
-        targets = re.findall(r"^([A-Za-z][\w-]*):", mk.read_text(errors="replace"), re.M)
+        targets = re.findall(r"^([A-Za-z][\w-]*):", mk.read_text(encoding="utf-8", errors="replace"), re.M)
         for t in ("build", "test", "lint", "check"):
             if t in targets:
                 cmds.setdefault(t, {"cmd": f"make {t}", "source": "Makefile"})

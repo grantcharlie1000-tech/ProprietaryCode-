@@ -246,9 +246,10 @@ def cursor_project_rule(root: Path) -> Path | None:
         f"{user_home() / '.cursor' / 'skills' / 'agentvault' / 'SKILL.md'}\n", encoding="utf-8")
     exclude = root / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
-    text = exclude.read_text() if exclude.exists() else ""
+    text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
     if ".cursor/rules/agentvault.mdc" not in text:
-        exclude.write_text(text.rstrip("\n") + ("\n" if text else "") + ".cursor/rules/agentvault.mdc\n")
+        exclude.write_text(text.rstrip("\n") + ("\n" if text else "") + ".cursor/rules/agentvault.mdc\n",
+                           encoding="utf-8")
     return rule
 
 

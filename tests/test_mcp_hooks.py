@@ -9,7 +9,7 @@ from conftest import SRC
 def _mcp(agent, cwd, messages):
     p = subprocess.Popen([sys.executable, "-m", "agentvault", "mcp", "--agent", agent] if agent else
                          [sys.executable, "-m", "agentvault", "mcp"], cwd=cwd, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                          env={**os.environ, "PYTHONPATH": str(SRC)})
     out, err = p.communicate("\n".join(json.dumps(m) for m in messages) + "\n", timeout=120)
     return [json.loads(l) for l in out.splitlines() if l.strip()]

@@ -711,7 +711,21 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _configure_streams() -> None:
+    """Never crash on output encoding (e.g. Windows cp1252 consoles/pipes): emit UTF-8 to pipes
+    (what agents read) and replace unencodable characters on legacy consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream.isatty():
+                stream.reconfigure(errors="replace")  # type: ignore[attr-defined]
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.cmd == "backup" and args.action in ("verify", "restore") and not args.file:
