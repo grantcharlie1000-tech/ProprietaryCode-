@@ -41,7 +41,7 @@ class CLI:
     def __call__(self, *args, cwd=None, input=None, check=True, extra_env=None):
         e = {**os.environ, "PYTHONPATH": str(SRC), **(extra_env or {})}
         r = subprocess.run([sys.executable, "-m", "agentvault", *map(str, args)], cwd=str(cwd or self.cwd),
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", input=input, env=e,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", input=input if input is not None else "", env=e,
                            timeout=300)
         if check and r.returncode != 0:
             raise AssertionError(f"agentvault {' '.join(map(str, args))} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")

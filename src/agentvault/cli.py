@@ -366,7 +366,10 @@ def cmd_reveal(args) -> int:
 
     session = _session(args)
     pid, root = _project(args, session)
-    print(engine.reveal(session, pid, Path(args.file), root), end="")
+    text = engine.reveal(session, pid, Path(args.file), root)
+    sys.stdout.flush()
+    sys.stdout.buffer.write(text.encode("utf-8"))  # exact bytes: no newline translation on Windows
+    sys.stdout.buffer.flush()
     return 0
 
 
@@ -455,7 +458,7 @@ def _recovery_key(args) -> str | None:
     env = os.environ.get("AGENTVAULT_RECOVERY_KEY")
     if env:
         return env
-    if getattr(args, "cmd", "") == "recover" and sys.stdin.isatty():
+    if getattr(args, "cmd", "") == "recover" and sys.stdin.isatty() and not os.environ.get("AGENTVAULT_NONINTERACTIVE"):
         import getpass
 
         return getpass.getpass("Recovery key: ")

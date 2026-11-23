@@ -60,6 +60,10 @@ def choose_default_backend() -> str:
     return "file"
 
 
+def interactive() -> bool:
+    return sys.stdin.isatty() and not os.environ.get("AGENTVAULT_NONINTERACTIVE")
+
+
 def kcv(master_key: bytes) -> str:
     """Key check value: lets us detect a wrong key without exposing anything useful."""
     return crypto.hmac_hex(master_key, b"agentvault-key-check")[:32]
@@ -147,7 +151,7 @@ class Keystore:
         env = os.environ.get("AGENTVAULT_PASSPHRASE")
         if env:
             return env
-        if not sys.stdin.isatty():
+        if not interactive():
             raise AuthError("passphrase backend needs AGENTVAULT_PASSPHRASE or an interactive terminal")
         while True:
             a = getpass.getpass("New AgentVault passphrase: ")
@@ -180,7 +184,7 @@ class Keystore:
         elif backend == "passphrase":
             pw = passphrase or os.environ.get("AGENTVAULT_PASSPHRASE")
             if not pw:
-                if not sys.stdin.isatty():
+                if not interactive():
                     raise AuthError("vault is locked: set AGENTVAULT_PASSPHRASE or run interactively")
                 pw = getpass.getpass("AgentVault passphrase: ")
             slot = meta["slots"]["passphrase"]
