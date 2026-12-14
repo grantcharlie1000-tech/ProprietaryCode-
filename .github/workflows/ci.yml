@@ -44,25 +44,24 @@ jobs:
         run: |
           python -m pip install build
           python -m build
-      - name: Wheel contains the skill and slash commands
-        run: python -c "import zipfile,glob; z=zipfile.ZipFile(glob.glob('dist/*.whl')[0]); n=z.namelist(); assert 'agentvault/SKILL.md' in n; assert sum('commands/' in x for x in n)==3, n; print('ok')"
-      - name: Smoke test the built wheel in a clean venv
+      - name: Verify wheel contains SKILL.md and slash command (zero runtime deps)
+        run: |
+          python -c "import zipfile, glob; z = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); n = z.namelist(); assert 'agentvault/SKILL.md' in n; assert 'agentvault/commands/agentvault-protect.md' in n; print('ok')"
+      - name: Smoke test built wheel in a clean venv
         env:
           AGENTVAULT_HOME: ${{ runner.temp }}/vault
-          AGENTVAULT_DISABLE_KEYRING: "1"
+          AGENTVAULT_USER_HOME: ${{ runner.temp }}/userhome
         run: |
           python -m venv /tmp/wheelenv
           /tmp/wheelenv/bin/pip install dist/*.whl
-          /tmp/wheelenv/bin/agentvault install --agents none
-          mkdir -p /tmp/demo && cd /tmp/demo && git init -q && echo 'def hello():\n    return 1' > app.py && git add -A && git -c user.email=a@b -c user.name=c commit -qm init
-          /tmp/wheelenv/bin/agentvault init
-          /tmp/wheelenv/bin/agentvault record --kind convention --title "Greeting style" --body "hello returns ints" --verified
-          /tmp/wheelenv/bin/agentvault context "change hello" | grep -q "Greeting style"
-          /tmp/wheelenv/bin/agentvault lock app.py
-          test ! -f /tmp/demo/app.py && test -f /tmp/demo/app.py.avenc
-          /tmp/wheelenv/bin/agentvault unlock
-          grep -q "def hello" /tmp/demo/app.py
-          /tmp/wheelenv/bin/agentvault verify
+          mkdir -p /tmp/demo/pkg && cd /tmp/demo
+          printf 'from .core import compute\n' > pkg/__init__.py
+          printf '# core math\ndef compute(x):\n    a = x + 10\n    b = a * 2\n    c = b - 5\n    return c\n' > pkg/core.py
+          git init -q && git add -A && git -c user.email=a@b -c user.name=c commit -qm init
+          /tmp/wheelenv/bin/agentvault protect --no-test
+          python3 -c "import sys; sys.path.insert(0, '/tmp/demo'); from pkg import compute; assert compute(5) == 25"
+          /tmp/wheelenv/bin/agentvault restore
+          grep -q "core math" /tmp/demo/pkg/core.py
 
   install-scripts:
     name: install scripts (${{ matrix.os }})
@@ -80,24 +79,27 @@ jobs:
         if: runner.os != 'Windows'
         env:
           AGENTVAULT_HOME: ${{ runner.temp }}/vault
-          AGENTVAULT_DISABLE_KEYRING: "1"
+          AGENTVAULT_USER_HOME: ${{ runner.temp }}/userhome
         run: |
-          sh scripts/install.sh --agents none
-          ~/.local/bin/agentvault status
-          ~/.local/bin/agentvault verify
-          sh scripts/uninstall.sh --purge --yes
-          test ! -e "$AGENTVAULT_HOME"
+          mkdir -p "$AGENTVAULT_USER_HOME/.claude"
+          sh scripts/install.sh
+          ~/.local/bin/agentvault --help | grep -q "protect"
+          ~/.local/bin/agentvault --help | grep -q "restore"
+          test -f "$AGENTVAULT_USER_HOME/.claude/skills/agentvault/SKILL.md"
+          sh scripts/uninstall.sh --purge
+          test ! -e "$AGENTVAULT_USER_HOME/.claude/skills/agentvault/SKILL.md"
       - name: Install and uninstall (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           AGENTVAULT_HOME: ${{ runner.temp }}\vault
-          AGENTVAULT_DISABLE_KEYRING: "1"
+          AGENTVAULT_USER_HOME: ${{ runner.temp }}\userhome
         run: |
-          ./scripts/install.ps1 --agents none
+          New-Item -ItemType Directory -Force -Path "$env:AGENTVAULT_USER_HOME\.claude" | Out-Null
+          ./scripts/install.ps1
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & "$env:LOCALAPPDATA\AgentVault-app\bin\agentvault.cmd" status
-          & "$env:LOCALAPPDATA\AgentVault-app\bin\agentvault.cmd" verify
+          & "$env:LOCALAPPDATA\AgentVault-app\bin\agentvault.cmd" --help
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          ./scripts/uninstall.ps1 --purge --yes
-          if (Test-Path $env:AGENTVAULT_HOME) { exit 1 }
+          if (-not (Test-Path "$env:AGENTVAULT_USER_HOME\.claude\skills\agentvault\SKILL.md")) { exit 1 }
+          ./scripts/uninstall.ps1 --purge
+          if (Test-Path "$env:AGENTVAULT_USER_HOME\.claude\skills\agentvault\SKILL.md") { exit 1 }

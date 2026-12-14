@@ -4,23 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentvault"
-version = "0.1.0"
-description = "One skill that gives your authorised AI coding agents private, encrypted, persistent knowledge of your codebases."
+version = "1.0.0"
+description = "One AI skill that transforms your codebase into an unreadable maze while keeping a private local master map for your authorised agents."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "AgentVault contributors" }]
-keywords = ["ai", "agents", "claude-code", "codex", "cursor", "mcp", "knowledge", "encryption"]
+keywords = ["ai", "agents", "claude-code", "codex", "cursor", "obfuscation", "ast", "skill"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Operating System :: OS Independent",
   "Topic :: Software Development",
-  "Topic :: Security :: Cryptography",
 ]
-dependencies = ["cryptography>=41"]
+dependencies = []
 
 [project.optional-dependencies]
-keyring = ["keyring>=24"]
 dev = ["pytest>=7"]
 
 [project.scripts]
@@ -36,7 +34,7 @@ packages = ["src/agentvault"]
 "SKILL.md" = "agentvault/SKILL.md"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "SKILL.md", "README.md", "LICENSE", "docs", "scripts", "examples"]
+include = ["src", "tests", "SKILL.md", "README.md", "LICENSE", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

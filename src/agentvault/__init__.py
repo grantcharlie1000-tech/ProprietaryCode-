@@ -1,3 +1,3 @@
-"""AgentVault: private, encrypted, persistent codebase knowledge for AI coding agents."""
+"""AgentVault: turn public code into a maze while keeping a private local master map for your AI agents."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

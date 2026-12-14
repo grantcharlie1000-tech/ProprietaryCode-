@@ -1,54 +1,78 @@
 # AgentVault
 
-**Make your source code proprietary — encrypt it or obfuscate it — and give the AI coding agents you authorise private, persistent knowledge of it. One skill for Claude Code, Codex, Cursor and any MCP client.**
+**One AI skill. Two commands. Public code becomes an unreadable maze; your private local document is the map.**
 
-AgentVault protects your code two ways and keeps a private, encrypted knowledge vault **outside the
-repository** so your agents still understand it:
+```bash
+agentvault protect      # Turn your codebase into a verified, zero-regression maze + private MASTER.md
+agentvault restore      # Bring back clean, readable source anytime (keeping post-protection edits)
+```
 
-- **🔒 Encrypt — `agentvault lock`.** Replaces files with AES-256-GCM ciphertext (`*.avenc`) and removes
-  the plaintext. Without the key the code is **undecipherable** — safe to commit, push, fork or back up.
-  `agentvault unlock` restores it exactly. This is the strongest protection.
-- **🫥 Obfuscate — `agentvault protect`** (or the `/agentvault-protect` slash command). Renames local
-  identifiers, strips comments and minifies, so the visible source is **hard to read but still runs**.
-  A private **decipher key** (identifier mappings + a byte-exact canonical copy) stays in the vault for
-  your authorised agents, so it is *never impossible to read with the vault — only hard without it*.
-  Behaviour-preserving, verified against your tests, and fully reversible with `agentvault restore`.
-- **🧠 Private agent knowledge.** Architecture, symbols and dependency graphs, conventions, decisions,
-  build/debug commands, known failure modes and verified discoveries — encrypted, deduplicated, provenance-
-  and confidence-tracked, flagged stale when code changes, and served to agents as a ranked, token-budgeted
-  digest. It is what keeps obfuscated code understandable to the agents you trust.
+AgentVault transforms your repository into aggressively obfuscated, still-runnable source code while generating a comprehensive **private Master Map (`MASTER.md`) outside Git**. Your AI coding agents (Claude Code, Codex, Cursor, and any skill-aware agent) automatically consult that private map before reading or editing code, and automatically update it whenever they make changes — keeping agent productivity near normal while leaving anyone without the private map facing an impenetrable labyrinth.
 
-Other properties:
+- **No source encryption.** Every public file remains standard, directly runnable Python / JavaScript / TypeScript.
+- **No broken functionality.** Every protection run stages the transformed tree and verifies your test suite before touching a single file.
+- **No runtime performance regressions.** AST transforms are compile-time constant-folded or zero-overhead, and Control-Flow Flattening is benchmark-verified with automatic backoff if latency exceeds tolerance.
+- **Zero third-party dependencies.** Pure Python 3.10+ standard library (optional Node.js enables `node --check` verification for JS/TS).
+- **Strictly two user-facing commands:** `agentvault protect` and `agentvault restore`. Everything else happens automatically.
 
-- **One canonical skill.** [`SKILL.md`](SKILL.md) plus slash commands are installed for every supported
-  agent. All agents share one local vault through one CLI/MCP interface and one permission model.
-- **Local-first.** No cloud account, API key, subscription or hosted backend. Python 3.10+ and the
-  `cryptography` package are all it needs.
-- **Per-project keys and per-agent grants.** A random key per project; each agent unwraps only the projects
-  it was authorised for. OS keychain, passphrase or file key storage. One-time recovery key, encrypted
-  backups, tamper-evident audit log.
+---
 
-> **Honest limitations.** Encryption makes code undecipherable *without the key* — but to edit or run it
-> you unlock with the key, and any program running as *your* OS user can read what you can while the
-> keystore is unlocked. Obfuscation raises the cost of reading code; it is not DRM and the running
-> behaviour stays observable. AgentVault's agent permissions stop honest agents from overreaching, give
-> you revocation and an audit trail, and keep code and knowledge out of repositories and backups in
-> plaintext. They are **not** a sandbox against a malicious process or an administrator.
-> See [docs/SECURITY.md](docs/SECURITY.md).
+## How the Maze Works
+
+When you run `agentvault protect`, AgentVault runs a multi-layer semantics-preserving pipeline:
+
+| Layer | What Changes in Public Code | Runtime Impact |
+|---|---|---|
+| **Architectural Restructuring** | Purely internal Python modules are relocated into an opaque labyrinth subpackage (`_l*/_m*.py`) with rewritten internal imports. Self-contained functions from public modules are scattered across scrambled shard modules (`_l*/_s*.py`) under cryptic names, leaving zero-overhead direct re-export bindings in the original module paths. | **Zero** (direct imports, no wrapper frames) |
+| **Aggressive Identifier Obfuscation** | Renames local variables, comprehensions, exception targets, coordinated closure/`nonlocal` cell variables, nested functions, private module globals, import aliases (`import math as _iq4`), and scoped JS/TS locals/parameters to non-sequential cryptic tokens. | **Zero** (identical bytecode slot access) |
+| **Unconventional AST Rewrites** | De Morgan boolean rewrites (`if a and b:` → `if not (not a or not b):`), `is`/`is not` inversions, randomized `if`/`else` branch flips, ternary assignment folding, and independent adjacent tuple-assignment fusion. | **Zero** |
+| **Compile-Time Constant Encoding** | Encodes integer literals as XOR expressions (`(0x5a3c ^ 0x5a39)`), which CPython and V8 constant-fold at compile/parse time into identical constant loads. | **Zero** (folded at compile time) |
+| **Control-Flow Flattening (CFF)** | Flattens eligible multi-statement functions into scrambled hex state-machine dispatchers (`while _s != 0x3b: if _s == 0x91: ...`) so linear reading jumps erratically across blocks. Automatically backs off if `--bench-cmd` detects overhead above `--perf-tolerance`. | **Guarded** (verified by benchmark) |
+| **Comment & Docstring Stripping** | Strips all comments and non-runtime docstrings (automatically preserving docstrings when `__doc__` or docstring-driven frameworks like `click`/`typer`/`fastapi`/`doctest` are detected) and packs adjacent simple statements with `;`. | **Zero** |
+
+---
+
+## The Private Master Map (Outside Git)
+
+Before modifying any file, AgentVault creates a private local directory **strictly outside Git**:
+
+- **Linux:** `~/.local/share/agentvault/projects/<project>-<hash>/`
+- **macOS:** `~/Library/Application Support/AgentVault/projects/<project>-<hash>/`
+- **Windows:** `%LOCALAPPDATA%\AgentVault\projects\<project>-<hash>\`
+- **Override:** `$AGENTVAULT_HOME`
+
+Inside that private directory:
+
+- **`MASTER.md`** — the comprehensive private Master Document containing:
+  - Architecture overview, entrypoints, detected build/test commands, and verification/benchmark metrics
+  - Complete **File & Labyrinth Shard Map** (`original path` ↔ `obfuscated path / shard`)
+  - Complete **Symbol, Import Alias & Local Identifier Ledger**
+  - **Control-Flow Flattening State Tables** (mapping every hex state `0x91` directly back to the exact logical step it performs!)
+  - **Preserved Original Comments & Docstrings Index**
+  - **Living Change Log**, updated automatically whenever an agent edits protected code
+- **`files/<slug>.md`** — per-file deep reference sheets containing the full original annotated source + local/CFF tables so agents don't bloat their context window on large repos.
+- **`manifest.json`** — machine-readable hashes, restructuring ledger, and reversible mappings.
+- **`snapshots/`** — byte-exact copies of every original file for lossless restoration.
+
+### Automatic Agent Consult & Update Loop
+
+`agentvault protect` (and the install script) automatically wires your AI coding agents with zero manual steps:
+
+- **Global Skill:** Installs [`SKILL.md`](SKILL.md) for Claude Code (`~/.claude/skills/agentvault/`), Codex (`~/.codex/skills/agentvault/`), Cursor (`~/.cursor/skills/agentvault/`), and `~/.agents/skills/agentvault/`.
+- **Claude Code Hooks:** Installs `SessionStart` (injects the private `MASTER.md` path at session start) plus `PostToolUse` (`Edit|Write|MultiEdit`) and `Stop` hooks that automatically sync `MASTER.md` after every edit and warn if any comment accidentally leaked into public code.
+- **Git-Excluded Local Pointers:** For in-place git repositories, writes `CLAUDE.local.md` and `.cursor/rules/agentvault.mdc` listed strictly in `.git/info/exclude` (invisible to `git status` and never committed, and removed automatically on `agentvault restore`).
+- **Codex Integration:** Adds a marked block in `~/.codex/AGENTS.md` pointing Codex to the automatic session lookup and sync helper.
 
 ---
 
 ## Install
 
-Requires Python 3.10+ and git. Node.js is optional; it adds verification for JavaScript protection.
+Requires **Python 3.10+**. Node.js is optional (enables `node --check` syntax verification for JS/TS files).
 
 **Linux / macOS**
 
 ```bash
 git clone https://github.com/grantcharlie1000-tech/ProprietaryCode-.git AgentVault
-```
-
-```bash
 sh AgentVault/scripts/install.sh
 ```
 
@@ -59,125 +83,76 @@ git clone https://github.com/grantcharlie1000-tech/ProprietaryCode-.git AgentVau
 powershell -ExecutionPolicy Bypass -File AgentVault\scripts\install.ps1
 ```
 
-The installer:
+Or install directly with `pip`:
 
-1. creates a private Python environment (`~/.local/share/agentvault-app`, or `%LOCALAPPDATA%\AgentVault-app` on Windows) and links the `agentvault` command,
-2. detects the OS and creates the vault in the per-user data directory: `~/.local/share/agentvault`, `~/Library/Application Support/AgentVault` or `%LOCALAPPDATA%\AgentVault`,
-3. generates the master key and stores it in the OS keychain when available. Otherwise it uses an owner-only key file. `--keystore passphrase` is also available,
-4. prints a **one-time recovery key**. Store it offline,
-5. detects Claude Code, Codex and Cursor, installs the skill and integration for each one, and authorises them.
-
-Options are passed through, e.g. `sh scripts/install.sh --agents claude-code,codex --keystore passphrase`.
-Alternative: `pip install "agentvault[keyring] @ git+https://github.com/grantcharlie1000-tech/ProprietaryCode-.git"` then `agentvault install`.
+```bash
+pip install "git+https://github.com/grantcharlie1000-tech/ProprietaryCode-.git"
+```
 
 **Uninstall**
 
 ```bash
-sh scripts/uninstall.sh
+sh AgentVault/scripts/uninstall.sh             # removes CLI & agent integrations (keeps private vaults)
+sh AgentVault/scripts/uninstall.sh --purge     # also deletes private vaults
 ```
 
-This removes the integrations and the program but keeps your vault. To delete the vault too, run `sh scripts/uninstall.sh --purge --yes`. Windows: `scripts\uninstall.ps1`.
+Windows: `powershell -ExecutionPolicy Bypass -File AgentVault\scripts\uninstall.ps1`.
 
-## Quick start
+---
+
+## Usage
+
+### 1. Protect a Codebase
 
 ```bash
 cd ~/code/my-project
-agentvault init                         # register + index the project (repo is not modified)
-agentvault status
+agentvault protect
 ```
 
-That's it. Your agents now follow the skill on their own:
+That's it. AgentVault automatically:
+1. Checks that your git working tree is clean (pass `--allow-dirty` or `--out DIR` otherwise).
+2. Saves byte-exact snapshots outside Git.
+3. Restructures and obfuscates Python and JavaScript/TypeScript files in a staging directory.
+4. Auto-detects and runs your test suite (and optional `--bench-cmd`) on both the original and obfuscated trees before applying anything.
+5. Generates your private `MASTER.md` + `files/*.md` outside Git and wires local agent discovery.
+
+**Common options for `agentvault protect`:**
 
 ```bash
-# what an agent runs before a substantial edit
-agentvault context "add rate limiting to the login endpoint" --paths api/auth.py
-# ...and after verified work
-agentvault record --kind failure --title "Login 500 when Redis is down" \
-  --body "auth.limiter must fall back to in-memory buckets; see api/auth.py:limiter()" \
-  --paths api/auth.py --verified --evidence "pytest tests/test_auth.py: 14 passed"
-agentvault sync
+agentvault protect --out ../my-project-public         # write obfuscated copy without touching the repo
+agentvault protect --test-cmd "pytest -q"             # custom test command (or --no-test to skip)
+agentvault protect --bench-cmd "python bench.py"      # enforce runtime perf ceiling (default +15%)
+agentvault protect --perf-tolerance 0.05              # tighten max allowed overhead to 5%
+agentvault protect --level standard                   # identifiers + comment stripping without CFF/packing
+agentvault protect --dry-run                          # preview plan as JSON without modifying files
 ```
 
-Claude Code also gets a `SessionStart` hook that injects a short project brief, and a `Stop` hook that
-incrementally re-indexes. Codex and Cursor get the skill plus the MCP server.
-
-## Slash commands (Claude Code, Codex)
-
-`agentvault install` also installs ready-made commands so you can protect a codebase in one step:
-
-- **`/agentvault-protect`** — walk the codebase, make it proprietary and hard to read (reversible
-  obfuscation), build the decipher key for your agents, then brief you on what changed.
-- **`/agentvault-encrypt`** — encrypt chosen files so they cannot be read without your key.
-- **`/agentvault-unlock`** — decrypt locked files back to editable source.
-
-(For Codex these are installed as prompts in `~/.codex/prompts/`.)
-
-## Commands
-
-| Command | What it does |
-|---|---|
-| `agentvault install` / `uninstall` | Machine setup: vault, keystore, agent adapters. Uninstall keeps data unless `--purge --yes`. |
-| `agentvault init [PATH]` | Register an existing project, then index it. Knowledge stays outside the repo. |
-| `agentvault new NAME [--git] [--github [--private]]` | Scaffold a new project. Optionally runs `git init`, and creates a GitHub repo through `gh` only when you pass `--github`. |
-| `agentvault status` | Vault, keystore, adapters, project knowledge and index summary. |
-| `agentvault lock [paths] [--all]` | **Encrypt** source files (AES-256-GCM) to `*.avenc`; removes and git-ignores the plaintext. Unreadable without the key. |
-| `agentvault unlock [paths] [--permanently]` | **Decrypt** locked files back to editable source (authenticated). |
-| `agentvault locked` | List encrypted files and whether any plaintext is currently exposed. |
-| `agentvault sync [--full]` | Incremental index: symbols, imports, dependency/call graph, build commands. Flags stale knowledge. |
-| `agentvault context TASK [--paths ...] [--budget N]` | Ranked, token-budgeted knowledge + relevant code + dependencies. |
-| `agentvault record --kind K --title T --body B [--verified --evidence E] [--key K]` | Record knowledge. Deduplicated, versioned, secrets redacted. |
-| `agentvault search QUERY` / `show [ID]` / `forget ID` | Query, inspect and retire knowledge. |
-| `agentvault graph SYMBOL` / `graph --file PATH` | Approximate execution paths / file imports and importers. |
-| `agentvault protect --out DIR` / `--in-place --yes` | **Opt-in** reversible source protection, verified with `--test-cmd` and `--bench-cmd`. |
-| `agentvault restore [--run ID] [--to DIR] --yes` | Restore canonical source: byte-exact, and edits made after protection are kept. |
-| `agentvault reveal FILE` | Show an obfuscated file with its original names and comments (the decipher key). |
-| `agentvault verify [--repair]` | Check every encrypted file, snapshot, agent grant and the audit chain. |
-| `agentvault backup create\|verify\|restore` | Encrypted, integrity-checked backups. Restore on a new machine with the recovery key. |
-| `agentvault recover --recovery-key K` | Regain owner access if the keychain or key file is lost. |
-| `agentvault keystore --backend keyring\|passphrase\|file` | Change how the master key is protected. |
-| `agentvault authorize NAME [--projects ...\|--all-projects] [--scopes read,write]` | Grant an agent access. |
-| `agentvault revoke NAME [--project P] [--rotate --yes]` | Revoke an agent. `--rotate` re-encrypts the affected projects. |
-| `agentvault agents` / `audit [--verify]` / `projects` | Inspect grants, audit log, projects. |
-| `agentvault mcp --agent NAME` / `mcp-config NAME` | MCP stdio server for any MCP client / config snippet. |
-
-Global options: `--agent NAME` (act as an authorised agent), `--project NAME|ID`, `--home DIR`, `--json`.
-Exit codes: 2 not installed/not a project, 3 unauthorised, 4 corrupt/tampered, 5 confirmation required,
-7 transform refused, 8 verification failed.
-
-## Agents
-
-| Agent | Integration installed by `agentvault install` |
-|---|---|
-| Claude Code | `~/.claude/skills/agentvault/SKILL.md`; `SessionStart` and `Stop` hooks plus `AGENTVAULT_AGENT=claude-code` in `~/.claude/settings.json` |
-| OpenAI Codex | `~/.codex/skills/agentvault/SKILL.md`; marked block in `~/.codex/AGENTS.md`; `[mcp_servers.agentvault]` in `~/.codex/config.toml` |
-| Cursor | `~/.cursor/skills/agentvault/SKILL.md`; `agentvault` server in `~/.cursor/mcp.json`; per-project `.cursor/rules/agentvault.mdc` that is git-excluded and never committed |
-| Anything else | `agentvault mcp --agent NAME` (MCP stdio) or the CLI with `--agent NAME`. See [docs/AGENTS.md](docs/AGENTS.md) |
-
-Every edit to an agent's config is marker-delimited and backed up once (`*.agentvault-bak`). `uninstall`
-removes exactly what was added.
-
-## Documentation
-
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components, data model, key hierarchy, retrieval
-- [docs/SECURITY.md](docs/SECURITY.md): threat model, guarantees and non-guarantees, operational advice
-- [docs/PROTECTION.md](docs/PROTECTION.md): source-protection techniques, safety rules, reversibility
-- [docs/AGENTS.md](docs/AGENTS.md): adapters, MCP, adding other agents
-- [examples/](examples/): end-to-end walkthroughs
-
-## Development
+### 2. Restore Clean Source Anytime
 
 ```bash
-python -m venv .venv && . .venv/bin/activate
+agentvault restore
 ```
+
+- **Unmodified files** restore **100% byte-for-byte** from the private snapshots, and all opaque labyrinth shard files and git-excluded local pointers are cleanly removed.
+- **Files edited after protection** preserve every edit while automatically de-obfuscating identifiers and import aliases back to readable names (pass `--force-snapshot` to discard post-protection edits and restore exact snapshots).
+
+---
+
+## Honest Trade-offs
+
+Obfuscation raises the reverse-engineering cost of reading public source dramatically while keeping the code directly runnable without decryption keys or runtime traps. It is **not** cryptographic DRM — runtime behaviour remains observable and determined reverse-engineers can still debug executing code. Also remember that commits made *before* running `agentvault protect` remain readable in git history; to publish only obfuscated code, push from a fresh repository or `--out DIR` export.
+
+---
+
+## Development & Testing
 
 ```bash
-pip install -e ".[dev]" && python -m pytest -q
+python -m venv .venv
+# activate .venv, then:
+pip install -e ".[dev]"
+python -m pytest -q
 ```
 
-The test suite is mostly real integration tests. The CLI runs in separate processes against real
-encrypted vaults, real git repositories, real `pytest` runs and Node.js. CI runs it on Linux,
-macOS and Windows with Python 3.10, 3.12 and 3.13, builds the wheel and exercises the install scripts.
-
-## Licence
+## License
 
 MIT. See [LICENSE](LICENSE).

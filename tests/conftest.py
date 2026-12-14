@@ -12,39 +12,38 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    """Isolated AgentVault environment: vault home, fake user home with agent dirs, fast KDF."""
+    """Isolated AgentVault environment (private vault + fake user home for agent configs)."""
     home = tmp_path / "vault"
     user = tmp_path / "userhome"
-    for d in (".claude", ".codex", ".cursor"):
+    for d in (".claude", ".codex", ".cursor", ".agents"):
         (user / d).mkdir(parents=True)
-    e = {
-        "AGENTVAULT_HOME": str(home),
-        "AGENTVAULT_USER_HOME": str(user),
-        "AGENTVAULT_DISABLE_KEYRING": "1",
-        "AGENTVAULT_SCRYPT_N": "1024",
-        "AGENTVAULT_NONINTERACTIVE": "1",
-        "AGENTVAULT_FORCE_MODULE_CMD": "1",
-    }
-    for k, v in e.items():
-        monkeypatch.setenv(k, v)
-    for k in ("AGENTVAULT_AGENT", "AGENTVAULT_TOKEN", "AGENTVAULT_PASSPHRASE"):
-        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AGENTVAULT_HOME", str(home))
+    monkeypatch.setenv("AGENTVAULT_USER_HOME", str(user))
     return {"home": home, "user": user, "tmp": tmp_path}
 
 
 class CLI:
-    """Runs the real CLI in a separate process (as an agent or user would)."""
+    """Runs the real `agentvault` CLI in a separate subprocess."""
 
     def __init__(self, cwd: Path):
         self.cwd = cwd
 
-    def __call__(self, *args, cwd=None, input=None, check=True, extra_env=None):
+    def __call__(self, *args, cwd=None, check=True, extra_env=None):
         e = {**os.environ, "PYTHONPATH": str(SRC), **(extra_env or {})}
-        r = subprocess.run([sys.executable, "-m", "agentvault", *map(str, args)], cwd=str(cwd or self.cwd),
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", input=input if input is not None else "", env=e,
-                           timeout=300)
+        r = subprocess.run(
+            [sys.executable, "-m", "agentvault", *map(str, args)],
+            cwd=str(cwd or self.cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=e,
+            timeout=300,
+        )
         if check and r.returncode != 0:
-            raise AssertionError(f"agentvault {' '.join(map(str, args))} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
+            raise AssertionError(
+                f"agentvault {' '.join(map(str, args))} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}"
+            )
         return r
 
     def json(self, *args, **kw):
@@ -52,13 +51,47 @@ class CLI:
 
 
 SAMPLE_FILES = {
-    "calc/__init__.py": '"""Tiny calculator package used as a protection target."""\nfrom .core import add, mean, stats\n',
-    "calc/core.py": textwrap.dedent('''\
-        """Core arithmetic.
+    "billing/__init__.py": (
+        '"""Billing engine package."""\n'
+        "from .engine import add, invoice_total, mean, stats\n"
+    ),
+    "billing/internal_rates.py": textwrap.dedent("""\
+        \"\"\"Purely internal tax and discount tables (should be relocated into labyrinth).\"\"\"
 
-        Convention: all public functions validate input and raise ValueError.
-        """
+        # Standard tiered discount thresholds
+        _BASE_RATE = 0.08
+
+
+        def tier_discount(subtotal):
+            # VIP customers above 500 get 15% off
+            discount = 0.0
+            if subtotal >= 500:
+                discount = 0.15
+            elif subtotal >= 100:
+                discount = 0.05
+            bonus = 0.02 if subtotal >= 1000 else 0.0
+            total_rate = discount + bonus
+            return total_rate
+
+
+        def apply_tax(amount, rate=_BASE_RATE):
+            taxed = amount * (1.0 + rate)
+            return round(taxed, 2)
+    """),
+    "billing/engine.py": textwrap.dedent("""\
+        \"\"\"Core billing arithmetic and invoice calculation.
+
+        Convention: all public functions validate empty inputs with ValueError.
+        \"\"\"
         import math
+        from .internal_rates import apply_tax, tier_discount
+
+
+        def _clamp_non_negative(value):
+            # Internal guard against negative totals
+            if value < 0:
+                return 0.0
+            return float(value)
 
 
         def add(a, b):
@@ -68,7 +101,7 @@ SAMPLE_FILES = {
 
 
         def mean(values):
-            """Arithmetic mean."""
+            \"\"\"Arithmetic mean.\"\"\"
             if not values:
                 raise ValueError("empty")
             total = 0
@@ -89,41 +122,44 @@ SAMPLE_FILES = {
             return {"mean": avg, "stdev": spread, "cv": ratio}
 
 
+        def invoice_total(prices, tax_rate=0.08):
+            # Compute final customer invoice with tiered discount and tax
+            if not prices:
+                raise ValueError("no items")
+            subtotal = sum(prices)
+            disc_rate = tier_discount(subtotal)
+            discounted = _clamp_non_negative(subtotal * (1.0 - disc_rate))
+            final_amount = apply_tax(discounted, tax_rate)
+            return final_amount
+
+
         def heavy(n):
             acc = 0
             for i in range(n):
-                acc += i * i % 7
+                acc += (i * i) % 7
             return acc
-        '''),
-    "calc/cli.py": textwrap.dedent('''\
-        import sys
-        from .core import stats
-
-
-        def main(argv=None):
-            numbers = [float(x) for x in (argv or sys.argv[1:])]
-            print(stats(numbers))
-
-
-        if __name__ == "__main__":
-            main()
-        '''),
-    "web/util.js": textwrap.dedent('''\
-        // Utility helpers
+    """),
+    "web/util.js": textwrap.dedent("""\
+        // Utility helpers for pricing UI
         /* multi-line
-           comment */
+           explanatory comment */
         const pattern = /\\/\\/not-a-comment/g;
-        function shout(s) {
-          return s.toUpperCase() + "!"; // trailing
+        function computeTotal(price, qty) {
+          const base = price * qty;
+          const fee = 15; // flat handling fee
+          return base + fee;
+        }
+        function shout(text) {
+          const upper = text.toUpperCase();
+          return upper + "!"; // trailing comment
         }
         const url = "http://example.com/a//b";
-        module.exports = { shout, pattern, url };
-        '''),
-    "tests/test_calc.py": textwrap.dedent('''\
-        import math
+        module.exports = { computeTotal, shout, pattern, url };
+    """),
+    "tests/test_billing.py": textwrap.dedent("""\
         import pytest
-        from calc import add, mean, stats
-        from calc.core import heavy
+        from billing import add, invoice_total, mean, stats
+        from billing.engine import heavy
 
 
         def test_add():
@@ -141,11 +177,19 @@ SAMPLE_FILES = {
             assert s["mean"] == 5 and s["stdev"] == 2
 
 
+        def test_invoice_total():
+            # subtotal 600 -> 15% discount -> 510 -> 8% tax -> 550.80
+            assert invoice_total([200, 400]) == 550.8
+            assert invoice_total([50]) == 54.0
+            with pytest.raises(ValueError):
+                invoice_total([])
+
+
         def test_heavy():
-            assert heavy(1000) == sum(i * i % 7 for i in range(1000))
-        '''),
-    "bench.py": "from calc.core import heavy\nheavy(200000)\n",
-    "README.md": "# sample\n",
+            assert heavy(2000) == sum((i * i) % 7 for i in range(2000))
+    """),
+    "bench.py": "from billing.engine import heavy\nheavy(250000)\n",
+    "README.md": "# sample billing\n",
 }
 
 
@@ -153,12 +197,14 @@ def make_project(path: Path, git: bool = True) -> Path:
     for rel, content in SAMPLE_FILES.items():
         p = path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
+        p.write_text(content, encoding="utf-8")
     if git:
         subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
         subprocess.run(["git", "-C", str(path), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(path), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit",
-                        "-qm", "init"], check=True)
+        subprocess.run(
+            ["git", "-C", str(path), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"],
+            check=True,
+        )
     return path
 
 
@@ -170,11 +216,3 @@ def project(env):
 @pytest.fixture()
 def cli(project):
     return CLI(project)
-
-
-@pytest.fixture()
-def installed(env, cli, project):
-    r = cli("install")
-    rk = next(line.strip() for line in r.stdout.splitlines() if line.strip().count("-") == 7)
-    cli("init")
-    return {"recovery_key": rk, **env, "project": project}

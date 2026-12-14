@@ -1,45 +1,29 @@
-"""Exception hierarchy. Every error maps to a stable CLI exit code."""
+"""Minimal exception hierarchy with stable CLI exit codes."""
 
 
 class AgentVaultError(Exception):
     exit_code = 1
 
 
-class NotInstalledError(AgentVaultError):
-    """The AgentVault home has not been initialised (run `agentvault install`)."""
+class ProjectNotProtectedError(AgentVaultError):
+    """The target directory has no recorded AgentVault protection state."""
 
     exit_code = 2
 
 
-class ProjectNotFoundError(AgentVaultError):
-    exit_code = 2
-
-
-class AuthError(AgentVaultError):
-    """Authentication/authorisation failure (bad token, revoked agent, out-of-scope project)."""
+class UnsafePathError(AgentVaultError):
+    """Refused an unsafe path (e.g., vault directory inside the repository)."""
 
     exit_code = 3
 
 
-class VaultCorruptError(AgentVaultError):
-    """Ciphertext failed authentication, or a structural integrity check failed."""
-
-    exit_code = 4
-
-
-class ConfirmationRequired(AgentVaultError):
-    """A destructive operation was requested without explicit confirmation."""
-
-    exit_code = 5
-
-
-class LockTimeout(AgentVaultError):
-    exit_code = 6
-
-
 class TransformError(AgentVaultError):
+    """Codebase protection or restoration could not be completed safely."""
+
     exit_code = 7
 
 
 class VerificationFailed(AgentVaultError):
+    """Functional tests or performance benchmarks failed verification."""
+
     exit_code = 8

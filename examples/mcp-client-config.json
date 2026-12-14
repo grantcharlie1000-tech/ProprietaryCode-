@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "agentvault": {
-      "command": "agentvault",
-      "args": ["mcp", "--agent", "my-agent"]
-    }
-  }
-}
